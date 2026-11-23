@@ -361,9 +361,10 @@ test("every Text element in the plugin is plain text", () => {
   }
 })
 
-test("the logo is byte-for-byte the canonical file", () => {
-  const h = crypto.createHash("sha256").update(fs.readFileSync(path.join(root, "assets", "rhq-logo.png"))).digest("hex")
-  assert.strictEqual(h, "c3ceefcffda8027970b5ffebe55d98b8170a97880a2802b36d46dd0d59c2d494")
+test("the two keycap logos are byte-for-byte the canonical files", () => {
+  const want = { "rhq-keycap-paper.png": "ad321dbb6367828953951c6add867c4184dc0ae7228ffc9f089455f83b1a9120", "rhq-keycap-ink.png": "4e0a0ff517804271d16ae48af395ff01073dcd328c72bf0fc7bb1a30d2dd2f35" }
+  for (const f in want) assert.strictEqual(crypto.createHash("sha256").update(fs.readFileSync(path.join(root, "assets", f))).digest("hex"), want[f], f)
+  assert.ok(!fs.existsSync(path.join(root, "assets", "rhq-logo.png")))
 })
 
 test("About: the parent owns the link cursor, and the Marketplace link is the plugin's own page", () => {

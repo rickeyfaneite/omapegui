@@ -194,4 +194,4 @@ MIT. See [LICENSE](LICENSE).
 
 ## Trademark
 
-The RHQ name and the /RHQ logo (`assets/rhq-logo.png`) belong to RicardoHQ LLC. They are not covered by the MIT license. If you fork OmaPegui, remove or replace them.
+The RHQ name and the /RHQ keycap logo (`assets/rhq-keycap-paper.png` and `assets/rhq-keycap-ink.png`) belong to RicardoHQ LLC. They are not covered by the MIT license. If you fork OmaPegui, remove or replace them.

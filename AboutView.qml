@@ -44,7 +44,7 @@ Item {
     anchors.centerIn: parent
     spacing: 0
 
-    // The mark, with the site's warm glow behind it (the only light effect).
+    // The mark, with the soft glow behind it in the brand cobalt (the only light effect).
     Item {
       id: logoBox
       width: about.logoSide
@@ -69,8 +69,8 @@ Item {
             centerRadius: glow.r
             focalX: glow.r
             focalY: glow.r
-            GradientStop { position: 0.0; color: Qt.rgba(210 / 255, 86 / 255, 47 / 255, about.light ? 0.06 : 0.10) }
-            GradientStop { position: 1.0; color: Qt.rgba(210 / 255, 86 / 255, 47 / 255, 0) }
+            GradientStop { position: 0.0; color: Qt.rgba(25 / 255, 91 / 255, 176 / 255, about.light ? 0.07 : 0.14) }
+            GradientStop { position: 1.0; color: Qt.rgba(25 / 255, 91 / 255, 176 / 255, 0) }
           }
           PathLine { x: glow.width; y: 0 }
           PathLine { x: glow.width; y: glow.height }
@@ -81,7 +81,8 @@ Item {
 
       Image {
         anchors.fill: parent
-        source: Qt.resolvedUrl("assets/rhq-logo.png")
+        // Paper keycap on dark themes, ink keycap on light ones; never recoloured or masked.
+        source: Qt.resolvedUrl(about.light ? "assets/rhq-keycap-ink.png" : "assets/rhq-keycap-paper.png")
         fillMode: Image.PreserveAspectFit
         sourceSize: Qt.size(about.logoSide * Screen.devicePixelRatio, about.logoSide * Screen.devicePixelRatio)
         smooth: true
