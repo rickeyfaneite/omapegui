@@ -18,6 +18,7 @@ OmaPegui is a clipboard history panel for the Omarchy shell. It slides up from t
 - Click a card to copy it and close the panel. Press Enter to paste it into the window that had focus.
 - Right-click a card for Paste, Copy, Paste as plain text, Open link, Save to category, and Delete.
 - Categories: save clips into named, colored tabs. A saved clip is its own copy, so it stays after Omarchy trims its history.
+- Settings: manage your categories, pick a size, choose the tab it opens on and how many cards a tab lists.
 - Keyboard and mouse both work for everything, including the menus.
 - Follows the active Omarchy theme for colors and fonts.
 - Clicking anywhere outside the strip closes it.
@@ -68,6 +69,7 @@ You can also toggle the panel from a terminal with `omarchy-shell shell toggle i
 | Page Up, Page Down | Move several cards at a time |
 | Enter | Paste the selected card into the window that had focus |
 | Ctrl+1 to Ctrl+9 | Paste the nth card of the ones currently in view |
+| Ctrl+, or the gear | Open Settings; Esc goes back |
 | Delete | Delete the selected entry from the history, or remove it from the category |
 | Esc | Clear the search; with nothing to clear, close the panel |
 | Backspace, Ctrl+Backspace, Ctrl+U | Edit the search text (one character, one word, everything) |
@@ -98,6 +100,36 @@ Saved data lives in `~/.local/state/omarchy/omapegui/`:
 - `times.json` holds the "copied x ago" labels for history entries.
 - `salt` is a random value used to label those entries (see below).
 
+## Settings
+
+Press Ctrl+, or click the gear at the right end of the top row. Settings replaces the cards inside the same panel, so the keyboard, the menus and the dialogs work the way they do everywhere else. Esc goes back to the strip with your search and selection as you left them. Tab and Shift+Tab (or Ctrl+Left and Ctrl+Right) move between the three sections.
+
+![Settings, Categories section, with demo categories](docs/settings.png)
+
+**Categories** lists every category with its clip count. Create, rename, change the color, reorder and delete them here; the buttons on the focused row, the row menu (Enter or right-click), F2, Shift+Up and Shift+Down, and Delete all work. Deleting asks once. These are the same actions as the tab menu in the strip, with the same checks.
+
+**Panel** has three rows. Left and Right change a choice at once, and the strip updates while it is open.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Size | Standard | Compact, Standard or Large. Changes the height of the strip and the width of the cards together. |
+| Open on | History | The tab the strip shows when it opens: History, the last tab you used, or one category. |
+| Cards shown | 100 | How many cards a tab lists, newest first: 50, 100, 200 or 500. Search looks through everything and lists up to this many matches. |
+
+Omarchy's clipboard keeps its last 500 copies. That number belongs to the built-in clipboard plugin, and OmaPegui does not change it. "Last tab used" is forgotten when the shell restarts. If the category you chose for Open on is deleted, the strip opens on History.
+
+**About** shows the version, the license and three links.
+
+![About](docs/about.png)
+
+The three settings are stored in OmaPegui's own entry in `~/.config/omarchy/shell.json`, written through the shell. You can edit the keys by hand (`"size"`, `"cardLimit"`, `"openOn"`) and the change applies live. A missing or invalid value falls back to the default, and choosing a default again removes the key, so a full reset leaves the entry as it was before. Categories are not in that file; they stay in `categories.json`.
+
+To open Settings from a terminal or a keybind:
+
+```bash
+omarchy-shell io.github.rickeyfaneite.omapegui openSettings
+```
+
 ## Copy to category
 
 Select something in any app, run the command, and a small picker lists your categories. Type to filter, move with the arrow keys, press Enter to choose, Esc to cancel (a click works too). The item is saved into the category as its own copy, with the same limits and checks as Save to category, and it is also left on the regular clipboard. The picker says "Saved to <category>" and closes. "New category…" at the end of the list creates one on the spot.
@@ -122,6 +154,7 @@ Ctrl+C is sent with Hyprland's own key-state dispatcher, the way Omarchy's unive
 
 ## Privacy and security
 
+- Settings are written only to OmaPegui's own entry in ~/.config/omarchy/shell.json, through the shell's own API. Nothing else in that file is touched.
 - Nothing is sent over the network. The only thing the plugin launches besides its own helper scripts is `xdg-open`, and only when you choose Open link on an http or https link.
 - The state folder and its `images` folder are created with mode 0700 and set to 0700 again every time the plugin loads. The JSON files and the salt are 0600. If the state folder is a symlink or is not owned by you, the plugin does not use it and shows a message in the panel.
 - Saved clips are kept in plain text, as is, until you remove them. They outlive the built-in history on purpose, so do not save anything you would not want to find on disk later.
@@ -158,3 +191,7 @@ rm -r ~/.local/state/omarchy/omapegui
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Trademark
+
+The RHQ name and the /RHQ logo (`assets/rhq-logo.png`) belong to RicardoHQ LLC. They are not covered by the MIT license. If you fork OmaPegui, remove or replace them.

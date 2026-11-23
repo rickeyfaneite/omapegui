@@ -6,6 +6,9 @@ const C = require(path.join(root, "Classify.js"))
 const K = require(path.join(root, "Categories.js"))
 const H = require(path.join(root, "ClipboardHistory.js"))
 const G = require(path.join(root, "Grab.js"))
+const S = require(path.join(root, "Settings.js"))
+const fs = require("fs")
+const crypto = require("crypto")
 
 let passed = 0
 function test(name, fn) {
@@ -217,6 +220,111 @@ test("the picker describes what it is about to save on one short line", () => {
   assert.strictEqual(G.describe({ kind: "image" }), "Image")
   assert.strictEqual(G.describe({ kind: "text", text: "a\n  b\tc" }), "a b c")
   assert.ok(G.describe({ kind: "text", text: "x".repeat(200) }).length <= 48)
+})
+
+const DEF = { size: "standard", cardLimit: 100, openOn: "history" }
+
+test("settings: anything that is not an object gives the defaults", () => {
+  for (const v of [null, undefined, [], "x", 5, true, {}]) assert.deepStrictEqual(S.normalize(v), DEF)
+})
+
+test("settings: size keeps the three names, anything else is standard", () => {
+  for (const n of ["compact", "standard", "large"]) assert.strictEqual(S.normalize({ size: n }).size, n)
+  for (const v of ["huge", 3, null, "", "Large", {}]) assert.strictEqual(S.normalize({ size: v }).size, "standard")
+})
+
+test("settings: cardLimit keeps 50, 100, 200, 500 as numbers only", () => {
+  for (const n of [50, 100, 200, 500]) assert.strictEqual(S.normalize({ cardLimit: n }).cardLimit, n)
+  for (const v of [75, "100", "200", 0, -1, 1e9, NaN, 1.5, null, [200]]) assert.strictEqual(S.normalize({ cardLimit: v }).cardLimit, 100, String(v))
+})
+
+test("settings: openOn is history, last or a short id without control characters", () => {
+  for (const v of ["history", "last", "kmwst3eyvip9"]) assert.strictEqual(S.normalize({ openOn: v }).openOn, v)
+  for (const v of [42, "", "x".repeat(65), "a\nb", "a\u0000b", null, {}]) assert.strictEqual(S.normalize({ openOn: v }).openOn, "history")
+  assert.strictEqual(S.normalize({ openOn: "x".repeat(64) }).openOn, "x".repeat(64))
+})
+
+test("settings: the standard size is today's layout and the others keep the card shape", () => {
+  assert.deepStrictEqual(S.sizeSpec("standard"), { panelHeight: 332, cardWidth: 230 })
+  assert.deepStrictEqual(S.sizeSpec("nonsense"), { panelHeight: 332, cardWidth: 230 })
+  const shape = n => (S.sizeSpec(n).panelHeight - 82) / S.sizeSpec(n).cardWidth
+  for (const n of ["compact", "large"]) assert.ok(Math.abs(shape(n) / shape("standard") - 1) < 0.02, n)
+  assert.deepStrictEqual(S.sizeSpec("compact"), { panelHeight: 288, cardWidth: 190 })
+  assert.deepStrictEqual(S.sizeSpec("large"), { panelHeight: 388, cardWidth: 282 })
+})
+
+test("settings: the tab to open on", () => {
+  const ids = ["a", "b"]
+  assert.strictEqual(S.resolveOpenOn("history", "b", ids), "history")
+  assert.strictEqual(S.resolveOpenOn("last", "b", ids), "b")
+  assert.strictEqual(S.resolveOpenOn("last", "gone", ids), "history")
+  assert.strictEqual(S.resolveOpenOn("last", "history", ids), "history")
+  assert.strictEqual(S.resolveOpenOn("a", "b", ids), "a")
+  assert.strictEqual(S.resolveOpenOn("deleted", "b", ids), "history")
+})
+
+test("settings: reading shell.json", () => {
+  const id = "io.github.rickeyfaneite.omapegui"
+  const good = JSON.stringify({ version: 1, plugins: [{ id: "x" }, { id, size: "large", extra: { n: 1 } }] })
+  assert.strictEqual(S.entryFromShellJson("{", id).readable, false)
+  assert.strictEqual(S.entryFromShellJson("", id).readable, false)
+  assert.strictEqual(S.entryFromShellJson(JSON.stringify({ version: 2, plugins: [] }), id).readable, false)
+  assert.strictEqual(S.entryFromShellJson(JSON.stringify({ version: 1 }), id).readable, false)
+  assert.strictEqual(S.entryFromShellJson("[]", id).readable, false)
+  assert.strictEqual(S.entryFromShellJson("x".repeat(1048577), id).readable, false)
+  assert.deepStrictEqual(S.entryFromShellJson(JSON.stringify({ version: 1, plugins: [{ id: "x" }] }), id), { readable: true, entry: null })
+  const a = S.entryFromShellJson(good, id)
+  assert.strictEqual(a.readable, true)
+  assert.strictEqual(a.entry.size, "large")
+  a.entry.size = "compact"
+  assert.strictEqual(S.entryFromShellJson(good, id).entry.size, "large")
+})
+
+test("settings: what is written drops id and defaults, keeps unknown keys, mutates nothing", () => {
+  const disk = { id: "p", size: "large", mystery: [1, 2] }
+  const pending = { cardLimit: 200 }
+  const d0 = JSON.stringify(disk), p0 = JSON.stringify(pending)
+  assert.deepStrictEqual(S.mergeForWrite(disk, pending), { size: "large", mystery: [1, 2], cardLimit: 200 })
+  assert.strictEqual(JSON.stringify(disk), d0)
+  assert.strictEqual(JSON.stringify(pending), p0)
+  assert.deepStrictEqual(S.mergeForWrite({ id: "p", size: "large" }, { size: "standard" }), {})
+  assert.deepStrictEqual(S.mergeForWrite(null, { openOn: "history", cardLimit: 100, size: "compact" }), { size: "compact" })
+  assert.deepStrictEqual(S.mergeForWrite({ id: "p" }, {}), {})
+  assert.ok(S.sameEntry({ id: "p", a: 1, b: 2 }, { b: 2, a: 1 }))
+  assert.ok(!S.sameEntry({ a: 1 }, { a: 2 }))
+  assert.ok(S.sameEntry(null, { id: "p" }))
+})
+
+test("categories: moving one up or down", () => {
+  let store = K.addCategory(K.emptyData(), "A").data
+  store = K.addCategory(store, "B").data
+  store = K.addCategory(store, "C").data
+  const [a, b, c] = store.categories.map(x => x.id)
+  assert.strictEqual(K.moveCategory(store, a, -1), store)
+  assert.strictEqual(K.moveCategory(store, c, 1), store)
+  assert.strictEqual(K.moveCategory(store, "nope", 1), store)
+  const before = K.serialize(store)
+  const up = K.moveCategory(store, b, -1)
+  assert.deepStrictEqual(up.categories.map(x => x.name), ["B", "A", "C"])
+  assert.notStrictEqual(K.serialize(up), before)
+  assert.strictEqual(K.serialize(store), before)
+  const down = K.moveCategory(up, b, 1)
+  assert.strictEqual(K.serialize(down), before)
+  assert.strictEqual(up.categories[0].clips, store.categories[1].clips)
+})
+
+test("every Text element in the plugin is plain text", () => {
+  for (const f of fs.readdirSync(root).filter(n => n.endsWith(".qml"))) {
+    const src = fs.readFileSync(path.join(root, f), "utf8")
+    const texts = (src.match(/^\s*Text \{/gm) || []).length
+    const plain = (src.match(/textFormat: Text\.PlainText/g) || []).length
+    assert.strictEqual(plain, texts, f + ": " + texts + " Text, " + plain + " PlainText")
+  }
+})
+
+test("the logo is byte-for-byte the canonical file", () => {
+  const h = crypto.createHash("sha256").update(fs.readFileSync(path.join(root, "assets", "rhq-logo.png"))).digest("hex")
+  assert.strictEqual(h, "c3ceefcffda8027970b5ffebe55d98b8170a97880a2802b36d46dd0d59c2d494")
 })
 
 console.log(passed + " passed" + (process.exitCode ? ", some FAILED" : ""))

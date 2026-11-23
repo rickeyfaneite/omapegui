@@ -10,6 +10,7 @@ import "ClipboardHistory.js" as ClipboardHistory
 import "Classify.js" as Classify
 import "Categories.js" as Categories
 import "Grab.js" as Grab
+import "Settings.js" as Settings
 
 // OmaPegui: a bottom-edge strip of clipboard cards.
 //
@@ -76,6 +77,25 @@ Item {
   property bool catsWritable: false
   property string catsError: ""
   property string tab: "history"
+  // "strip" (the cards) or "settings"; the strip's tab, search and selection stay as they are meanwhile.
+  property string view: "strip"
+  property string lastTab: "history"
+  signal focusCategory(string id)
+
+  // Settings: OmaPegui's own entry in shell.json (see SettingsStore.qml).
+  SettingsStore {
+    id: settingsStore
+    shell: root.shell
+    pluginId: (root.manifest && root.manifest.id) ? String(root.manifest.id) : "io.github.rickeyfaneite.omapegui"
+    onSaveFailed: root.showNotice("Settings could not be saved to shell.json.")
+  }
+  readonly property var settings: Settings.normalize(settingsStore.entry)
+  readonly property alias settingsApi: settingsStore
+  readonly property alias slideItem: slide
+  readonly property string settingSize: root.settings.size
+  readonly property int settingLimit: root.settings.cardLimit
+  onSettingSizeChanged: Qt.callLater(function() { if (root.opened) root.scrollToSelected(false) })
+  onSettingLimitChanged: Qt.callLater(function() { root.rebuildIfOpen() })
   readonly property var activeCat: root.tab === "history" ? null : Categories.find(root.store, root.tab)
   readonly property bool inCategory: root.activeCat !== null
 
@@ -132,13 +152,13 @@ Item {
   readonly property int panelRadius: Math.max(Style.cornerRadius, Style.space(14))
   readonly property int cardRadius: Math.max(Style.cornerRadius, Style.space(9))
 
-  readonly property int panelHeight: Style.space(332)
+  readonly property int panelHeight: Style.space(Settings.sizeSpec(root.settingSize).panelHeight)
   readonly property int sidePad: Style.space(18)
-  readonly property int cardWidth: Style.space(230)
+  readonly property int cardWidth: Style.space(Settings.sizeSpec(root.settingSize).cardWidth)
   readonly property int cardGap: Style.space(14)
   readonly property int cardStep: cardWidth + cardGap
   readonly property int topRowHeight: Style.space(34)
-  readonly property int displayLimit: 100
+  readonly property int displayLimit: root.settingLimit
 
   // Palette: the theme's own colour roles, read from the current theme file.
   property var palette: ({})
@@ -182,8 +202,14 @@ Item {
       root.pendingPut.running = false
       root.pendingPut = null
     }
-    // Always opens on History, with nothing typed and the first card selected.
-    root.tab = "history"
+    // Opens on the tab the settings name (History by default), with nothing typed
+    // and the first card selected. Only the exact payload view "settings" opens Settings.
+    var wantSettings = false
+    try { wantSettings = !!payloadJson && JSON.parse(payloadJson).view === "settings" } catch (e) { wantSettings = false }
+    var ids = []
+    for (var ti = 0; ti < root.store.categories.length; ti++) ids.push(root.store.categories[ti].id)
+    root.tab = Settings.resolveOpenOn(root.settings.openOn, root.lastTab, ids)
+    root.view = wantSettings ? "settings" : "strip"
     root.filterText = ""
     root.selectedIndex = 0
     root.modal = ""
@@ -207,9 +233,25 @@ Item {
 
   function close() {
     closeTimer.stop()
+    root.lastTab = root.tab
     root.probeQueue = []
     root.modal = ""
     root.opened = false
+  }
+
+  // Opens the panel on Settings, through the shell so its open/closed bookkeeping stays right.
+  function openSettingsView() {
+    var ok = false
+    if (root.shell && typeof root.shell.summon === "function") {
+      try { ok = root.shell.summon("io.github.rickeyfaneite.omapegui", '{"view":"settings"}') } catch (e) { ok = false }
+    }
+    if (!ok) root.open('{"view":"settings"}')
+  }
+
+  function toggleSettings() {
+    root.modal = ""
+    root.view = root.view === "settings" ? "strip" : "settings"
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
   function toggle() {
@@ -225,6 +267,11 @@ Item {
 
     function saveToCategory(): string {
       return root.startGrab()
+    }
+
+    function openSettings(): string {
+      root.openSettingsView()
+      return "ok"
     }
   }
 
@@ -842,6 +889,7 @@ Item {
   // window gets focus back, so the strip must not linger.
   function closeNow() {
     closeTimer.stop()
+    root.lastTab = root.tab
     root.modal = ""
     root.opened = false
     revealAnim.stop()
@@ -1182,7 +1230,8 @@ Item {
       if (Categories.find(root.store, target)) root.commitData(Categories.renameCategory(root.store, target, name))
     } else {
       var id = root.createCategory(name, target)
-      if (id && !target) root.setTab(id)
+      if (id && root.view === "settings") root.focusCategory(id)
+      else if (id && !target) root.setTab(id)
     }
   }
 
@@ -1261,17 +1310,55 @@ Item {
     root.openCardMenu(t, Math.max(root.sidePad, x), root.panelHeight - list.y - Style.space(40))
   }
 
-  function openTabMenu(catId, anchorX, anchorBottom) {
+  function moveCategory(id, delta) {
+    if (!root.catsWritable) return
+    var next = Categories.moveCategory(root.store, id, delta)
+    if (next === root.store) return
+    if (root.commitData(next)) root.focusCategory(id)
+  }
+
+  function openOpenOnMenu(anchorX, anchorBottom) {
+    closeTimer.stop()
+    var cur = root.settings.openOn
+    var items = [
+      { id: "oo:history", label: "History", checked: cur === "history" },
+      { id: "oo:last", label: "Last tab used", checked: cur === "last" }
+    ]
+    if (root.store.categories.length > 0) items.push({ separator: true })
+    for (var i = 0; i < root.store.categories.length; i++) {
+      var c = root.store.categories[i]
+      items.push({ id: "oo:" + c.id, label: c.name, swatch: root.catColor(c), checked: cur === c.id })
+    }
+    root.menuKind = "openon"
+    root.menuTarget = ""
+    root.menuItems = items
+    root.menuCursor = 0
+    for (var j = 0; j < items.length; j++) if (items[j].checked) { root.menuCursor = j; break }
+    root.subOpen = false
+    root.menuAnchorX = anchorX
+    root.menuAnchorBottom = anchorBottom
+    root.modal = "menu"
+  }
+
+  function openTabMenu(catId, anchorX, anchorBottom, withMove) {
     if (!root.catsWritable) return
     closeTimer.stop()
     root.menuKind = "tab"
     root.menuTarget = catId
-    root.menuItems = [
+    var tabItems = [
       { id: "rename", label: "Rename", hint: "F2" },
-      { id: "colour", label: "Change color", sub: true },
-      { separator: true },
-      { id: "deletecat", label: "Delete", danger: true }
+      { id: "colour", label: "Change color", sub: true }
     ]
+    if (withMove) {
+      var cats = root.store.categories
+      var at = -1
+      for (var ci = 0; ci < cats.length; ci++) if (cats[ci].id === catId) at = ci
+      if (at > 0) tabItems.push({ id: "catup", label: "Move up", hint: "Shift+↑" })
+      if (at >= 0 && at < cats.length - 1) tabItems.push({ id: "catdown", label: "Move down", hint: "Shift+↓" })
+    }
+    tabItems.push({ separator: true })
+    tabItems.push({ id: "deletecat", label: "Delete", danger: true })
+    root.menuItems = tabItems
     root.menuCursor = 0
     root.subOpen = false
     root.menuAnchorX = anchorX
@@ -1309,6 +1396,10 @@ Item {
     var id = String(item.id)
     root.modal = ""
     root.subOpen = false
+    if (root.menuKind === "openon") {
+      if (id.indexOf("oo:") === 0) settingsStore.set("openOn", id.substring(3))
+      return
+    }
     if (id === "paste") root.pasteTarget(t)
     else if (id === "copy") root.copyAndClose(t)
     else if (id === "plain") root.pastePlainTarget(t)
@@ -1322,7 +1413,9 @@ Item {
     else if (id === "rename") {
       var cat = Categories.find(root.store, catId)
       if (cat) root.askName("rename", catId, cat.name)
-    } else if (id === "deletecat") root.askDeleteCategory(catId)
+    } else if (id === "catup") root.moveCategory(catId, -1)
+    else if (id === "catdown") root.moveCategory(catId, 1)
+    else if (id === "deletecat") root.askDeleteCategory(catId)
     else if (id.indexOf("color:") === 0) {
       if (Categories.find(root.store, catId)) root.commitData(Categories.recolorCategory(root.store, catId, id.substring(6)))
     }
@@ -1894,6 +1987,11 @@ Item {
             return
           }
 
+          if (root.view === "settings") {
+            settingsView.handleKey(event)
+            return
+          }
+
           if (event.key === Qt.Key_Escape) {
             if (root.filterText) root.setFilter("")
             else root.close()
@@ -1909,6 +2007,8 @@ Item {
             root.cycleTab(-1)
           } else if (ctrl && (event.key === Qt.Key_Left || event.key === Qt.Key_Right)) {
             root.cycleTab(event.key === Qt.Key_Right ? 1 : -1)
+          } else if (ctrl && event.key === Qt.Key_Comma) {
+            root.toggleSettings()
           } else if (ctrl && event.key >= Qt.Key_1 && event.key <= Qt.Key_9) {
             var nth = event.key - Qt.Key_1
             // Only on cards that have been painted: with a rebuild waiting, apply it
@@ -1962,6 +2062,7 @@ Item {
         // Tabs: History, the categories, then "+".
         Flickable {
           id: tabs
+          visible: root.view !== "settings"
           anchors.left: parent.left
           anchors.verticalCenter: parent.verticalCenter
           height: parent.height
@@ -2074,6 +2175,7 @@ Item {
 
         Rectangle {
           id: field
+          visible: root.view !== "settings"
           anchors.centerIn: parent
           width: Math.min(Style.space(380), parent.width - Style.space(520))
           height: parent.height
@@ -2145,8 +2247,97 @@ Item {
           }
         }
 
+        // Settings: the section pills (where the tabs are), and the way back.
+        Row {
+          visible: root.view === "settings"
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(6)
+
+          Repeater {
+            model: [{ id: "categories", name: "Categories" }, { id: "panel", name: "Panel" }, { id: "about", name: "About" }]
+
+            delegate: Rectangle {
+              id: secPill
+              required property var modelData
+              readonly property bool active: settingsView.section === modelData.id
+              height: Style.space(28)
+              width: secLabel.implicitWidth + Style.space(24)
+              radius: height / 2
+              color: active ? Util.alpha(root.textColor, 0.15) : (secHover.containsMouse ? Util.alpha(root.textColor, 0.08) : "transparent")
+              border.width: active ? 1 : 0
+              border.color: Util.alpha(root.textColor, 0.14)
+
+              Text {
+                id: secLabel
+                anchors.centerIn: parent
+                text: secPill.modelData.name
+                color: root.textColor
+                opacity: secPill.active ? 1 : 0.62
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.bold: secPill.active
+                textFormat: Text.PlainText
+              }
+
+              MouseArea {
+                id: secHover
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: settingsView.section = secPill.modelData.id
+              }
+            }
+          }
+        }
+
         Text {
+          visible: root.view === "settings"
+          anchors.right: gear.left
+          anchors.rightMargin: Style.space(10)
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Esc to go back"
+          color: root.textColor
+          opacity: 0.45
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          textFormat: Text.PlainText
+        }
+
+        Rectangle {
+          id: gear
           anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          width: Style.space(28)
+          height: width
+          radius: width / 2
+          color: root.view === "settings" ? Util.alpha(root.textColor, 0.15) : (gearHover.containsMouse ? Util.alpha(root.textColor, 0.12) : "transparent")
+          border.width: 1
+          border.color: root.view === "settings" ? Util.alpha(root.textColor, 0.14) : Util.alpha(root.textColor, 0.2)
+
+          Text {
+            anchors.centerIn: parent
+            text: "\u{f08bb}"
+            color: root.textColor
+            opacity: 0.75
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.icon
+            textFormat: Text.PlainText
+          }
+
+          MouseArea {
+            id: gearHover
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.toggleSettings()
+          }
+        }
+
+        Text {
+          visible: root.view !== "settings"
+          anchors.right: gear.left
+          anchors.rightMargin: Style.space(10)
           anchors.verticalCenter: parent.verticalCenter
           color: root.textColor
           opacity: 0.55
@@ -2183,6 +2374,7 @@ Item {
       // ------------------------------------------------------------ strip
       ListView {
         id: list
+        visible: root.view !== "settings"
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: topRow.bottom
@@ -2293,12 +2485,27 @@ Item {
         }
       }
 
+      // ------------------------------------------------------------ settings
+      SettingsView {
+        id: settingsView
+        host: root
+        visible: root.view === "settings"
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: topRow.bottom
+        anchors.bottom: parent.bottom
+        anchors.leftMargin: root.sidePad
+        anchors.rightMargin: root.sidePad
+        anchors.topMargin: (root.catsError.length > 0 || root.notice.length > 0) ? Style.space(30) : Style.space(10)
+        anchors.bottomMargin: Style.space(14)
+      }
+
       // ------------------------------------------------------------ empty
       Text {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.verticalCenter: list.verticalCenter
         width: parent.width - root.sidePad * 2
-        visible: root.rows.length === 0
+        visible: root.rows.length === 0 && root.view !== "settings"
         horizontalAlignment: Text.AlignHCenter
         elide: Text.ElideRight
         color: root.textColor

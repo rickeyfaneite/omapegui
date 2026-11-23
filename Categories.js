@@ -142,6 +142,19 @@ function renameCategory(data, id, name) {
   return mapCategories(data, function(c) { return c.id === id ? { id: c.id, name: clean, color: c.color, clips: c.clips } : c })
 }
 
+// Moves a category up (-1) or down (+1) in the list. The same object comes back when
+// the id is unknown or the move would leave the list; nothing is mutated.
+function moveCategory(data, id, delta) {
+  var from = -1
+  for (var i = 0; i < data.categories.length; i++) if (data.categories[i].id === id) from = i
+  var to = from + delta
+  if (from < 0 || to < 0 || to >= data.categories.length) return data
+  var cats = data.categories.slice()
+  var item = cats.splice(from, 1)[0]
+  cats.splice(to, 0, item)
+  return { version: 1, categories: cats }
+}
+
 function recolorCategory(data, id, color) {
   return mapCategories(data, function(c) { return c.id === id ? { id: c.id, name: c.name, color: color, clips: c.clips } : c })
 }
@@ -280,7 +293,7 @@ function clipRow(clip, imagesDir) {
 if (typeof module !== "undefined") {
   module.exports = {
     colorCycle: colorCycle, emptyData: emptyData, parse: parse, newId: newId, find: find,
-    addCategory: addCategory, renameCategory: renameCategory, recolorCategory: recolorCategory,
+    addCategory: addCategory, renameCategory: renameCategory, recolorCategory: recolorCategory, moveCategory: moveCategory,
     deleteCategory: deleteCategory, addClip: addClip, removeClip: removeClip, moveClip: moveClip,
     clipIndex: clipIndex, setClipName: setClipName, clipHaystack: clipHaystack, cleanName: cleanName, maxClipNameLength: maxClipNameLength, clipRow: clipRow, findClip: findClip, orphanedImages: orphanedImages, utf8Length: utf8Length, maxClipBytes: maxClipBytes, maxStoreBytes: maxStoreBytes, maxCategories: maxCategories, serialize: serialize
   }
