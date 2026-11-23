@@ -32,6 +32,23 @@ Item {
     referenceItem: view
   }
 
+  onPanelCursorChanged: Qt.callLater(ensurePanelVisible)
+  onSectionChanged: Qt.callLater(ensurePanelVisible)
+
+  // The focused Panel row stays fully inside the visible area (Compact is short).
+  function ensurePanelVisible() {
+    if (section !== "panel") return
+    var rows = [sizeRow, openOnRow, cardsRow]
+    var it = rows[panelCursor]
+    if (!it) return
+    var top = it.mapToItem(panelColumn, 0, 0).y + panelColumn.y
+    var bottom = top + it.height
+    var cy = panelSection.contentY
+    var maxY = Math.max(0, panelSection.contentHeight - panelSection.height)
+    if (top < cy) panelSection.contentY = Math.max(0, top - Style.space(4))
+    else if (bottom > cy + panelSection.height) panelSection.contentY = Math.min(maxY, bottom - panelSection.height + Style.space(4))
+  }
+
   onCatsChanged: catCursor = Math.max(0, Math.min(catCursor, rowsModel.length - 1))
 
   Connections {
@@ -39,17 +56,18 @@ Item {
     function onFocusCategory(id) {
       for (var i = 0; i < view.cats.length; i++) if (view.cats[i].id === id) { view.catCursor = i; catList.positionViewAtIndex(i, ListView.Contain); return }
     }
-    function onViewChanged() {
-      // Settings always opens on Categories, at the top of each section.
-      if (view.host.view === "settings") {
-        view.section = "categories"
-        view.catCursor = 0
-        view.panelCursor = 0
-        view.linkCursor = 0
-        gate.reset()
-        catList.positionViewAtBeginning()
-      }
-    }
+  }
+
+  // Settings always opens on Categories, at the top of each section. The host calls
+  // this every time it opens Settings, however it got there.
+  function enter() {
+    section = "categories"
+    catCursor = 0
+    panelCursor = 0
+    linkCursor = 0
+    panelSection.contentY = 0
+    gate.reset()
+    catList.positionViewAtBeginning()
   }
 
   function nextSection(delta) {
@@ -153,6 +171,7 @@ Item {
         required property var modelData
         readonly property bool isNew: !!modelData.isNew
         readonly property bool focused: view.section === "categories" && view.catCursor === index
+        readonly property bool showActions: !isNew && view.catsOk && (focused || rowHh.hovered)
         width: ListView.view.width
         height: Style.space(34)
         radius: view.host.cardRadius
@@ -160,6 +179,8 @@ Item {
         border.width: focused ? 1 : 0
         border.color: Util.alpha(view.host.accent, 0.85)
         opacity: isNew ? 0.7 : (view.catsOk ? 1 : 0.4)
+
+        HoverHandler { id: rowHh }
 
         MouseArea {
           id: rowHover
@@ -235,8 +256,8 @@ Item {
         Text {
           id: ccount
           visible: !crow.isNew
-          anchors.right: cbtns.visible ? cbtns.left : parent.right
-          anchors.rightMargin: cbtns.visible ? Style.space(8) : Style.space(14)
+          anchors.right: cbtns.left
+          anchors.rightMargin: Style.space(8)
           anchors.verticalCenter: parent.verticalCenter
           readonly property int n: crow.isNew ? 0 : crow.modelData.clips.length
           text: n + (n === 1 ? " clip" : " clips")
@@ -250,7 +271,9 @@ Item {
         // Row actions, on the focused row only.
         Row {
           id: cbtns
-          visible: crow.focused && !crow.isNew && view.catsOk
+          visible: !crow.isNew
+          opacity: crow.showActions ? 1 : 0
+          enabled: crow.showActions
           anchors.right: parent.right
           anchors.rightMargin: Style.space(6)
           anchors.verticalCenter: parent.verticalCenter
@@ -268,12 +291,12 @@ Item {
               required property var modelData
               readonly property bool possible: modelData.act === "up" ? crow.index > 0
                 : (modelData.act === "down" ? crow.index < view.cats.length - 1 : true)
-              visible: possible
-              width: possible ? Style.space(26) : 0
+              width: Style.space(26)
               height: Style.space(26)
               radius: width / 2
               color: btnMouse.containsMouse ? Util.alpha(view.textColor, 0.12) : "transparent"
-              opacity: 0.7
+              opacity: possible ? 0.7 : 0
+              enabled: possible
 
               Text {
                 anchors.centerIn: parent
@@ -310,20 +333,6 @@ Item {
       }
     }
 
-    Text {
-      visible: view.cats.length === 0
-      anchors.left: catList.left
-      anchors.leftMargin: Style.space(14)
-      anchors.bottom: catList.top
-      anchors.bottomMargin: -Style.space(30)
-      text: "No categories yet."
-      color: view.textColor
-      opacity: 0.5
-      font.family: view.host.fontFamily
-      font.pixelSize: Style.font.caption
-      textFormat: Text.PlainText
-    }
-
     Column {
       anchors.left: catList.right
       anchors.leftMargin: Style.space(32)
@@ -341,23 +350,62 @@ Item {
         font.pixelSize: Style.font.body
         textFormat: Text.PlainText
       }
+      Text {
+        visible: view.cats.length === 0
+        width: parent.width
+        elide: Text.ElideRight
+        text: "No categories yet."
+        color: view.textColor
+        opacity: 0.6
+        font.family: view.host.fontFamily
+        font.pixelSize: Style.font.caption
+        textFormat: Text.PlainText
+      }
       Item { width: 1; height: Style.space(6) }
-      Repeater {
-        model: ["↑ ↓  select", "Enter  options", "F2  rename", "Shift+↑ ↓  move", "Delete  delete"]
-        delegate: Item {
-          required property string modelData
-          width: parent.width
-          height: hintText.implicitHeight
-          Text {
-            id: hintText
-            width: parent.width
-            elide: Text.ElideRight
-            text: parent.modelData
-            color: view.textColor
-            opacity: 0.45
-            font.family: view.host.fontFamily
-            font.pixelSize: Style.font.caption
-            textFormat: Text.PlainText
+
+      // Keys in one column, what they do in the next, so both line up.
+      Row {
+        spacing: Style.space(14)
+
+        Column {
+          spacing: Style.space(2)
+          Repeater {
+            model: ["↑ ↓", "Enter", "F2", "Shift+↑ ↓", "Delete"]
+            delegate: Item {
+              required property string modelData
+              width: keyText.implicitWidth
+              height: keyText.implicitHeight
+              Text {
+                id: keyText
+                text: parent.modelData
+                color: view.textColor
+                opacity: 0.6
+                font.family: view.host.fontFamily
+                font.pixelSize: Style.font.caption
+                textFormat: Text.PlainText
+              }
+            }
+          }
+        }
+
+        Column {
+          spacing: Style.space(2)
+          Repeater {
+            model: ["select", "options", "rename", "move", "delete"]
+            delegate: Item {
+              required property string modelData
+              width: actText.implicitWidth
+              height: actText.implicitHeight
+              Text {
+                id: actText
+                text: parent.modelData
+                color: view.textColor
+                opacity: 0.45
+                font.family: view.host.fontFamily
+                font.pixelSize: Style.font.caption
+                textFormat: Text.PlainText
+              }
+            }
           }
         }
       }
@@ -423,7 +471,7 @@ Item {
     }
     Text {
       x: Style.space(14)
-      y: Style.space(12)
+      y: slot.y + (Style.space(28) - implicitHeight) / 2
       width: Style.space(136)
       text: prow.label
       elide: Text.ElideRight
@@ -468,11 +516,10 @@ Item {
       id: panelColumn
       y: Math.max(0, (panelSection.height - height) / 2)
       spacing: Style.space(2)
-      opacity: view.setOk ? 1 : 0.4
 
+      // Full strength even when the controls below are dimmed.
       Text {
         visible: !view.setOk
-        opacity: 1
         text: "Settings can't be saved: ~/.config/omarchy/shell.json could not be read."
         color: Commons.Color.urgent
         font.family: view.host.fontFamily
@@ -480,7 +527,13 @@ Item {
         textFormat: Text.PlainText
       }
 
+      Column {
+        id: panelRows
+        spacing: Style.space(2)
+        opacity: view.setOk ? 1 : 0.4
+
       PanelRow {
+        id: sizeRow
         rowIndex: 0
         label: "Size"
         help: "Height of the strip and width of the cards."
@@ -499,6 +552,7 @@ Item {
       }
 
       PanelRow {
+        id: openOnRow
         rowIndex: 1
         label: "Open on"
         help: "The tab the strip shows when it opens."
@@ -566,9 +620,10 @@ Item {
       }
 
       PanelRow {
+        id: cardsRow
         rowIndex: 2
         label: "Cards shown"
-        help: "How many cards a tab lists, newest first. Search looks through everything and lists up to this many matches. Omarchy's clipboard keeps its last 500 copies; OmaPegui does not change that number."
+        help: "How many cards a tab lists, newest first. Search covers everything. Omarchy keeps its last 500 copies; OmaPegui doesn't change that."
         Row {
           spacing: Style.space(6)
           Repeater {
@@ -582,6 +637,7 @@ Item {
           }
         }
       }
+      }
     }
   }
 
@@ -593,7 +649,7 @@ Item {
     host: view.host
     cursor: view.linkCursor
     gate: gate
-    onCursorChanged: view.linkCursor = cursor
+    onHoveredIndex: function(i) { view.linkCursor = i }
     onActivated: function(url) { view.host.openLinkTarget({ entryType: "text", kind: "link", text: url }) }
   }
 }

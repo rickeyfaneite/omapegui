@@ -114,9 +114,9 @@ Press Ctrl+, or click the gear at the right end of the top row. Settings replace
 | --- | --- | --- |
 | Size | Standard | Compact, Standard or Large. Changes the height of the strip and the width of the cards together. |
 | Open on | History | The tab the strip shows when it opens: History, the last tab you used, or one category. |
-| Cards shown | 100 | How many cards a tab lists, newest first: 50, 100, 200 or 500. Search looks through everything and lists up to this many matches. |
+| Cards shown | 100 | How many cards a tab lists, newest first: 50, 100, 200 or 500. Search covers everything and lists up to this many matches. |
 
-Omarchy's clipboard keeps its last 500 copies. That number belongs to the built-in clipboard plugin, and OmaPegui does not change it. "Last tab used" is forgotten when the shell restarts. If the category you chose for Open on is deleted, the strip opens on History.
+Omarchy keeps its last 500 copies. That number belongs to the built-in clipboard plugin, and OmaPegui doesn't change it. "Last tab used" is forgotten when the shell restarts. If the category you chose for Open on is deleted, the strip opens on History.
 
 **About** shows the version, the license and three links.
 
@@ -154,8 +154,8 @@ Ctrl+C is sent with Hyprland's own key-state dispatcher, the way Omarchy's unive
 
 ## Privacy and security
 
-- Settings are written only to OmaPegui's own entry in ~/.config/omarchy/shell.json, through the shell's own API. Nothing else in that file is touched.
-- Nothing is sent over the network. The only thing the plugin launches besides its own helper scripts is `xdg-open`, and only when you choose Open link on an http or https link.
+- Settings are written only to OmaPegui's own entry in ~/.config/omarchy/shell.json, through the shell's own API. Only OmaPegui's entry changes; the shell writes the file in its own format.
+- Nothing is sent over the network. The only thing the plugin launches besides its own helper scripts is `xdg-open`, and only for Open link on a card, or a link in About; both must be http or https.
 - The state folder and its `images` folder are created with mode 0700 and set to 0700 again every time the plugin loads. The JSON files and the salt are 0600. If the state folder is a symlink or is not owned by you, the plugin does not use it and shows a message in the panel.
 - Saved clips are kept in plain text, as is, until you remove them. They outlive the built-in history on purpose, so do not save anything you would not want to find on disk later.
 - Entries that a password manager marks as sensitive are skipped by Omarchy's capture, so they never reach the history and never reach the panel.

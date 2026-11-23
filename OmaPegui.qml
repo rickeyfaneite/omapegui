@@ -210,6 +210,7 @@ Item {
     for (var ti = 0; ti < root.store.categories.length; ti++) ids.push(root.store.categories[ti].id)
     root.tab = Settings.resolveOpenOn(root.settings.openOn, root.lastTab, ids)
     root.view = wantSettings ? "settings" : "strip"
+    if (wantSettings) settingsView.enter()
     root.filterText = ""
     root.selectedIndex = 0
     root.modal = ""
@@ -251,6 +252,7 @@ Item {
   function toggleSettings() {
     root.modal = ""
     root.view = root.view === "settings" ? "strip" : "settings"
+    if (root.view === "settings") settingsView.enter()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
@@ -2298,7 +2300,7 @@ Item {
           anchors.verticalCenter: parent.verticalCenter
           text: "Esc to go back"
           color: root.textColor
-          opacity: 0.45
+          opacity: 0.6
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           textFormat: Text.PlainText

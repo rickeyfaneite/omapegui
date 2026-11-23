@@ -280,19 +280,58 @@ test("settings: reading shell.json", () => {
   assert.strictEqual(S.entryFromShellJson(good, id).entry.size, "large")
 })
 
+const J = v => JSON.stringify(JSON.parse(JSON.stringify(v)))
+
 test("settings: what is written drops id and defaults, keeps unknown keys, mutates nothing", () => {
   const disk = { id: "p", size: "large", mystery: [1, 2] }
   const pending = { cardLimit: 200 }
   const d0 = JSON.stringify(disk), p0 = JSON.stringify(pending)
-  assert.deepStrictEqual(S.mergeForWrite(disk, pending), { size: "large", mystery: [1, 2], cardLimit: 200 })
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(S.mergeForWrite(disk, pending))), { size: "large", mystery: [1, 2], cardLimit: 200 })
   assert.strictEqual(JSON.stringify(disk), d0)
   assert.strictEqual(JSON.stringify(pending), p0)
-  assert.deepStrictEqual(S.mergeForWrite({ id: "p", size: "large" }, { size: "standard" }), {})
-  assert.deepStrictEqual(S.mergeForWrite(null, { openOn: "history", cardLimit: 100, size: "compact" }), { size: "compact" })
-  assert.deepStrictEqual(S.mergeForWrite({ id: "p" }, {}), {})
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(S.mergeForWrite({ id: "p", size: "large" }, { size: "standard" }))), {})
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(S.mergeForWrite(null, { openOn: "history", cardLimit: 100, size: "compact" }))), { size: "compact" })
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(S.mergeForWrite({ id: "p" }, {}))), {})
   assert.ok(S.sameEntry({ id: "p", a: 1, b: 2 }, { b: 2, a: 1 }))
   assert.ok(!S.sameEntry({ a: 1 }, { a: 2 }))
   assert.ok(S.sameEntry(null, { id: "p" }))
+})
+
+test("settings: sameEntry ignores key order at every depth and keeps array order", () => {
+  assert.ok(S.sameEntry({ id: "p", n: { a: 1, b: { c: [1, { x: 1, y: 2 }], d: 2 } } }, { n: { b: { d: 2, c: [1, { y: 2, x: 1 }] }, a: 1 } }))
+  assert.ok(!S.sameEntry({ n: [1, 2] }, { n: [2, 1] }))
+  assert.ok(!S.sameEntry({ n: { a: 1 } }, { n: { a: 1, b: 1 } }))
+  assert.ok(!S.sameEntry({ n: 1 }, { n: "1" }))
+})
+
+test("settings: a literal __proto__ key is just an unknown key", () => {
+  const id = "p"
+  const text = '{"version":1,"plugins":[{"id":"p","__proto__":{"size":"large","extra":42},"cardLimit":200}]}'
+  const r = S.entryFromShellJson(text, id)
+  assert.strictEqual(r.readable, true)
+  assert.deepStrictEqual(Object.keys(r.entry).sort(), ["__proto__", "cardLimit", "id"])
+  // it does not act as settings
+  assert.deepStrictEqual(S.normalize(r.entry), { size: "standard", cardLimit: 200, openOn: "history" })
+  assert.deepStrictEqual(S.normalize(JSON.parse('{"__proto__":{"size":"large"}}')), DEF)
+  // saving another setting keeps it exactly as it was, and does not flatten it into top-level keys
+  const w = S.mergeForWrite(r.entry, { size: "compact" })
+  assert.deepStrictEqual(Object.keys(w).sort(), ["__proto__", "cardLimit", "size"])
+  assert.strictEqual(w.size, "compact")
+  assert.strictEqual(w.extra, undefined)
+  assert.strictEqual(Object.getPrototypeOf(w), null)
+  const back = JSON.parse(JSON.stringify(w))
+  assert.deepStrictEqual(Object.keys(back).sort(), ["__proto__", "cardLimit", "size"])
+  assert.deepStrictEqual(Object.getOwnPropertyDescriptor(back, "__proto__").value, { size: "large", extra: 42 })
+  assert.ok(S.sameEntry(r.entry, JSON.parse(text).plugins[0]))
+  assert.deepStrictEqual(Object.keys(S.knownKeys(r.entry)), ["cardLimit"])
+  // pending with __proto__ as a key is an ordinary key too
+  const p = JSON.parse('{"__proto__":{"size":"large"}}')
+  assert.strictEqual(S.mergeForWrite({}, p).size, undefined)
+})
+
+test("settings: the known keys of an entry", () => {
+  assert.deepStrictEqual(Object.keys(S.knownKeys({ id: "p", size: "large", mystery: 1 })), ["size"])
+  assert.deepStrictEqual(Object.keys(S.knownKeys(null)), [])
 })
 
 test("categories: moving one up or down", () => {
@@ -325,6 +364,15 @@ test("every Text element in the plugin is plain text", () => {
 test("the logo is byte-for-byte the canonical file", () => {
   const h = crypto.createHash("sha256").update(fs.readFileSync(path.join(root, "assets", "rhq-logo.png"))).digest("hex")
   assert.strictEqual(h, "c3ceefcffda8027970b5ffebe55d98b8170a97880a2802b36d46dd0d59c2d494")
+})
+
+test("About: the parent owns the link cursor, and the Marketplace link is the plugin's own page", () => {
+  const about = fs.readFileSync(path.join(root, "AboutView.qml"), "utf8")
+  const view = fs.readFileSync(path.join(root, "SettingsView.qml"), "utf8")
+  assert.ok(!/onCursorChanged/.test(about) && !/about\.cursor\s*=[^=]/.test(about))
+  assert.ok(/onHoveredIndex/.test(view) && !/onCursorChanged/.test(view))
+  assert.ok(about.includes("https://plugins.omarchy.org/plugin.html?id=io.github.rickeyfaneite.omapegui"))
+  assert.ok(about.includes('sub: "plugins.omarchy.org"') && about.includes("\\u{f0a66}"))
 })
 
 console.log(passed + " passed" + (process.exitCode ? ", some FAILED" : ""))

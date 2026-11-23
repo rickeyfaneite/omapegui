@@ -32,9 +32,9 @@ function validOpenOn(v) {
 function normalize(entry) {
   var e = isObject(entry) ? entry : {}
   return {
-    size: sizeNames.indexOf(e.size) >= 0 ? e.size : defaults.size,
-    cardLimit: (typeof e.cardLimit === "number" && cardLimits.indexOf(e.cardLimit) >= 0) ? e.cardLimit : defaults.cardLimit,
-    openOn: validOpenOn(e.openOn) ? e.openOn : defaults.openOn
+    size: (own(e, "size") && sizeNames.indexOf(e.size) >= 0) ? e.size : defaults.size,
+    cardLimit: (own(e, "cardLimit") && typeof e.cardLimit === "number" && cardLimits.indexOf(e.cardLimit) >= 0) ? e.cardLimit : defaults.cardLimit,
+    openOn: (own(e, "openOn") && validOpenOn(e.openOn)) ? e.openOn : defaults.openOn
   }
 }
 
@@ -51,9 +51,22 @@ function resolveOpenOn(openOn, lastTab, ids) {
   return "history"
 }
 
+function own(o, k) {
+  return Object.prototype.hasOwnProperty.call(o, k)
+}
+
+// A plain dictionary with no prototype, so a stored key such as "__proto__" is an
+// ordinary key and can neither act as a setting nor be lost.
+function dict() {
+  return Object.create(null)
+}
+
+// Own enumerable properties only, into a prototype-less copy.
 function copyOf(o) {
-  var out = {}
-  for (var k in o) out[k] = o[k]
+  var out = dict()
+  if (o === null || typeof o !== "object") return out
+  var keys = Object.keys(o)
+  for (var i = 0; i < keys.length; i++) out[keys[i]] = o[keys[i]]
   return out
 }
 
@@ -67,40 +80,67 @@ function entryFromShellJson(text, id) {
   if (!isObject(data) || data.version !== 1 || !Array.isArray(data.plugins)) return none
   for (var i = 0; i < data.plugins.length; i++) {
     var p = data.plugins[i]
-    if (isObject(p) && p.id === id) return { readable: true, entry: copyOf(p) }
+    if (isObject(p) && own(p, "id") && p.id === id) return { readable: true, entry: copyOf(p) }
   }
   return { readable: true, entry: null }
 }
 
-// What to hand updateEntryInline: the disk entry with the pending changes on top,
-// without id, with every key that equals its default removed. Unknown keys stay.
-function mergeForWrite(diskEntry, pending) {
-  var out = isObject(diskEntry) ? copyOf(diskEntry) : {}
-  delete out.id
-  var p = isObject(pending) ? pending : {}
-  for (var k in p) out[k] = p[k]
-  for (var d in defaults) if (out[d] === defaults[d]) delete out[d]
+// Only the settings this plugin knows, as found in an entry (own properties, raw values).
+function knownKeys(entry) {
+  var out = dict()
+  if (!isObject(entry)) return out
+  for (var k in defaults) if (own(entry, k)) out[k] = entry[k]
   return out
+}
+
+// What to hand updateEntryInline: the entry as just read with the pending changes
+// on top, without id, with every key that equals its default removed. Unknown keys
+// stay, whatever they are called.
+function mergeForWrite(diskEntry, pending) {
+  var out = copyOf(isObject(diskEntry) ? diskEntry : null)
+  delete out.id
+  var p = isObject(pending) ? pending : null
+  if (p) {
+    var pk = Object.keys(p)
+    for (var i = 0; i < pk.length; i++) out[pk[i]] = p[pk[i]]
+  }
+  for (var d in defaults) if (own(out, d) && out[d] === defaults[d]) delete out[d]
+  return out
+}
+
+// A JSON text for a value that does not depend on object key order at any depth
+// (array order is kept).
+function canonical(v) {
+  if (Array.isArray(v)) {
+    var items = []
+    for (var i = 0; i < v.length; i++) items.push(canonical(v[i]))
+    return "[" + items.join(",") + "]"
+  }
+  if (v !== null && typeof v === "object") {
+    var keys = Object.keys(v).sort()
+    var parts = []
+    for (var j = 0; j < keys.length; j++) parts.push(JSON.stringify(keys[j]) + ":" + canonical(v[keys[j]]))
+    return "{" + parts.join(",") + "}"
+  }
+  var t = JSON.stringify(v)
+  return t === undefined ? "null" : t
+}
+
+// The entry without its id, in canonical form.
+function entryText(entry) {
+  var x = copyOf(isObject(entry) ? entry : null)
+  delete x.id
+  return canonical(x)
 }
 
 function sameEntry(a, b) {
-  var x = isObject(a) ? copyOf(a) : {}
-  var y = isObject(b) ? copyOf(b) : {}
-  delete x.id
-  delete y.id
-  return JSON.stringify(sortedKeys(x)) === JSON.stringify(sortedKeys(y))
-}
-
-function sortedKeys(o) {
-  var keys = Object.keys(o).sort()
-  var out = []
-  for (var i = 0; i < keys.length; i++) out.push([keys[i], o[keys[i]]])
-  return out
+  return entryText(a) === entryText(b)
 }
 
 if (typeof module !== "undefined") {
   module.exports = {
     defaults: defaults, sizes: sizes, cardLimits: cardLimits, sizeNames: sizeNames, normalize: normalize, sizeSpec: sizeSpec,
-    resolveOpenOn: resolveOpenOn, entryFromShellJson: entryFromShellJson, mergeForWrite: mergeForWrite, sameEntry: sameEntry
+    resolveOpenOn: resolveOpenOn, entryFromShellJson: entryFromShellJson, mergeForWrite: mergeForWrite, sameEntry: sameEntry,
+    knownKeys: knownKeys, canonical: canonical, entryText: entryText
   }
 }
