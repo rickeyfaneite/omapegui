@@ -68,11 +68,10 @@ function decide(inspection, extra) {
 // Image files some save or picker still owns, by file name: the live picker's image,
 // every queued save's, and the running one's. Two captures of the same image share a
 // name, so cleanup must skip every owned name, not only the sweep.
-function ownedImageNames(liveName, queue, running) {
+function ownedImageNames(liveName, queue) {
   var owned = {}
   if (liveName) owned[liveName] = true
-  var all = Array.isArray(queue) ? queue.slice() : []
-  if (running) all.push(running)
+  var all = Array.isArray(queue) ? queue : []
   for (var i = 0; i < all.length; i++) if (all[i] && all[i].kind === "save" && all[i].name) owned[all[i].name] = true
   return owned
 }
@@ -82,7 +81,16 @@ function ownedImageNames(liveName, queue, running) {
 // time; `run(job, done)` starts a job and calls `done` once it has finished, and each
 // job reads what it needs (ownership, references, the live picker) when it starts,
 // not when it was queued. Nothing deletes anything outside of a job.
-function makeQueue(run) {
+//
+// A job that throws, or whose `done` never comes, must never stop the queue: a throw
+// finishes the job, and a per-job watchdog (opts.watchdogMs, 30 s by default) finishes
+// it too. opts.startTimer(fn, ms) must return a function that cancels the timer (the
+// plugin supplies a QML Timer, the tests setTimeout); without it there is no watchdog.
+// opts.log(message) receives errors.
+function makeQueue(run, opts) {
+  opts = opts || {}
+  var watchdogMs = opts.watchdogMs === undefined ? 30000 : opts.watchdogMs
+  var log = typeof opts.log === "function" ? opts.log : function() {}
   var pending = []
   var current = null
   var queue = {
@@ -95,7 +103,6 @@ function makeQueue(run) {
       return true
     },
     pending: function() { return pending.slice() },
-    running: function() { return current },
     hasKind: function(kind) {
       if (current && current.kind === kind) return true
       for (var i = 0; i < pending.length; i++) if (pending[i].kind === kind) return true
@@ -107,14 +114,89 @@ function makeQueue(run) {
     var job = pending.shift()
     current = job
     var finished = false
-    run(job, function() {
+    var cancel = null
+    var finish = function() {
       if (finished) return
       finished = true
+      if (cancel) cancel()
       current = null
       pump()
-    })
+    }
+    if (watchdogMs > 0 && typeof opts.startTimer === "function") {
+      cancel = opts.startTimer(function() {
+        log("a " + job.kind + " job did not finish in " + watchdogMs + " ms; going on")
+        finish()
+      }, watchdogMs)
+    }
+    try { run(job, finish) } catch (e) {
+      log("a " + job.kind + " job failed: " + e)
+      finish()
+    }
   }
   return queue
+}
+
+// How a process ends, as a small state machine the plugin drives from its timer and
+// exit events. `deliver(ok, extra)` is what the queue's job is waiting for, and it is
+// called once, only after the process has really exited or the final hard-kill timer
+// has run out: never at the moment SIGTERM is sent, so a job cannot move on (and a
+// later job re-stage a file) while the old process may still be running.
+// Each call returns the actions to carry out.
+function makeProcessGate(deliver) {
+  var state = "running"
+  var delivered = false
+  function fire(ok, extra) {
+    if (delivered) return
+    delivered = true
+    deliver(ok, extra === undefined ? "" : extra)
+  }
+  return {
+    // The process exited. A normal exit reports its result; one after the deadline is a failure.
+    exited: function(ok, extra) {
+      var wasRunning = state === "running"
+      state = "done"
+      if (wasRunning) fire(ok, extra); else fire(false, "")
+      return ["destroy"]
+    },
+    // The process never started.
+    failedToStart: function() {
+      if (state !== "running") return []
+      state = "done"
+      fire(false, "")
+      return ["destroy"]
+    },
+    deadline: function() {
+      if (state !== "running") return []
+      state = "terminating"
+      return ["sigterm", "startGrace"]
+    },
+    graceElapsed: function() {
+      if (state !== "terminating") return []
+      state = "killing"
+      return ["sigkill", "startFinal"]
+    },
+    finalElapsed: function() {
+      if (state === "done") return []
+      state = "done"
+      fire(false, "")
+      return ["destroy"]
+    },
+    state: function() { return state },
+    delivered: function() { return delivered }
+  }
+}
+
+// What the grab does with its result when it is ready: open the picker, or, when the
+// main panel opened meanwhile, drop it (and clean up a staged image).
+function grabOutcome(panelOpen, item) {
+  if (!panelOpen) return { openPicker: true, cleanup: false }
+  return { openPicker: false, cleanup: !!(item && item.kind === "image") }
+}
+
+// Whether a sweep that just deleted should queue another: only if more remain and the
+// delete step worked (a failing delete must not loop).
+function sweepAgain(plan, deleteOk) {
+  return !!(plan && plan.more && deleteOk)
 }
 
 // The sweep's decision: from the complete folder listing, the well-formed names that no
@@ -234,6 +316,6 @@ if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
     ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage,
-    previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
+    previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

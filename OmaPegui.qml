@@ -305,7 +305,13 @@ Item {
   function runGrab(done) {
     if (root.pickOpen || root.opened) { done(); return }
     if (!root.catsWritable) { root.openPicker(null, "Saved clips are read-only"); done(); return }
-    var finish = function(item, message) { root.openPicker(item, message); done() }
+    var finish = function(item, message) {
+      // The main panel may have opened while the helper ran: then no picker, and a staged image is cleaned up.
+      var outcome = Grab.grabOutcome(root.opened || root.pickOpen, item)
+      if (outcome.openPicker) root.openPicker(item, message)
+      else if (outcome.cleanup) root.jobs.push({ kind: "gc", names: [item.name] })
+      done()
+    }
     root.runCapture(["hyprctl", "-j", "activewindow"], 2000, function(ok, text) {
       var decision = Grab.decide(ok ? Grab.parseActiveWindow(text) : null, root.settings.ctrlCClasses)
       root.runCapture([root.grabScript, "primary"], 7000, function(ok1, out1) {
@@ -856,43 +862,36 @@ Item {
       property bool hasPayload: false
       property var finished: null
       property var deadlineTimer: null
-      property bool settled: false
       stdinEnabled: hasPayload
 
-      // Runs once per process, whether it exited, never started, or overran.
-      property bool expired: false
-
-      function deliver(ok) {
-        if (settled) return
-        settled = true
-        if (deadlineTimer) deadlineTimer.destroy()
+      // How it ends (see Grab.makeProcessGate): the caller hears the result once, after
+      // the process has exited (or been killed), never at the moment SIGTERM is sent.
+      property var gate: Grab.makeProcessGate(function(ok) {
+        if (proc.deadlineTimer) proc.deadlineTimer.destroy()
         if (root.pendingPut === proc) root.pendingPut = null
-        var f = finished
+        var f = proc.finished
+        proc.finished = null
         if (f) f(ok)
+      })
+      function act(actions) {
+        for (var i = 0; i < actions.length; i++) {
+          var a = actions[i]
+          if (a === "sigterm") proc.running = false
+          else if (a === "startGrace") graceTimer.start()
+          else if (a === "sigkill") { if (typeof proc.signal === "function" && proc.running) proc.signal(9) }
+          else if (a === "startFinal") finalTimer.start()
+          else if (a === "destroy") proc.destroy()
+        }
       }
-      function settle(ok) {
-        deliver(ok)
-        destroy()
-      }
-      // See the capture component: report the failure, SIGTERM, wait for the exit.
-      function expire() {
-        if (expired) return
-        expired = true
-        deliver(false)
-        if (!running) { destroy(); return }
-        running = false
-        graceTimer.start()
-      }
+      // The deadline: ask the process to stop (SIGTERM, so its own cleanup runs).
+      function expire() { act(gate.deadline()) }
       property Timer graceTimer: Timer {
         interval: 1500
-        onTriggered: {
-          if (typeof proc.signal === "function" && proc.running) proc.signal(9)
-          proc.finalTimer.start()
-        }
+        onTriggered: proc.act(proc.gate.graceElapsed())
       }
       property Timer finalTimer: Timer {
         interval: 1000
-        onTriggered: proc.destroy()
+        onTriggered: proc.act(proc.gate.finalElapsed())
       }
 
       onStarted: {
@@ -901,15 +900,11 @@ Item {
           stdinEnabled = false   // closes stdin: the helper reads until EOF
         }
       }
-      onExited: function(code, status) {
-        if (proc.expired) { proc.destroy(); return }
-        settle(code === 0 && status === 0)
-      }
+      onExited: function(code, status) { proc.act(proc.gate.exited(code === 0 && status === 0)) }
       // A process that fails to start emits no exit, only this.
       onRunningChanged: {
-        if (!running && !settled && !expired) Qt.callLater(function() { if (!proc.settled) proc.settle(false) })
+        if (!running && gate.state() === "running") Qt.callLater(function() { proc.act(proc.gate.failedToStart()) })
       }
-
     }
   }
 
@@ -1091,7 +1086,31 @@ Item {
   }
 
   // The one queue for everything that touches staged or saved images. See Grab.makeQueue.
-  readonly property var jobs: Grab.makeQueue(function(job, done) { root.runJob(job, done) })
+  readonly property var jobs: Grab.makeQueue(function(job, done) { root.runJob(job, done) }, {
+    watchdogMs: 30000,
+    startTimer: function(fn, ms) { return root.startJobTimer(fn, ms) },
+    log: function(message) { console.warn("omapegui: " + message) }
+  })
+
+  Component {
+    id: jobTimerComponent
+    Timer {
+      property var callback: null
+      running: true
+      repeat: false
+      onTriggered: {
+        var f = callback
+        callback = null
+        destroy()
+        if (f) f()
+      }
+    }
+  }
+  // A one-shot timer for the queue's per-job watchdog; returns what cancels it.
+  function startJobTimer(fn, ms) {
+    var t = jobTimerComponent.createObject(root, { interval: ms, callback: fn })
+    return function() { if (t) { t.callback = null; t.destroy(); t = null } }
+  }
 
   function runJob(job, done) {
     if (job.kind === "grab") root.runGrab(done)
@@ -1104,7 +1123,7 @@ Item {
   // after its lookups): the picker's image and the sources of every save waiting in line.
   function ownedNow() {
     var live = (root.pickOpen && root.pickItem && root.pickItem.kind === "image") ? root.pickItem.name : ""
-    return Grab.ownedImageNames(live, root.jobs.pending(), null)
+    return Grab.ownedImageNames(live, root.jobs.pending())
   }
 
   function runImageSave(op, done) {
@@ -1166,7 +1185,7 @@ Item {
         var plan = Grab.sweepPlan(String(text).split("\n"), used, root.ownedNow(), 100)
         if (plan.del.length === 0) { done(); return }
         root.runCmd([root.imgRmScript].concat(plan.del), null, function(ok2) {
-          if (plan.more) root.jobs.pushSweepOnce()
+          if (Grab.sweepAgain(plan, ok2)) root.jobs.pushSweepOnce()
           done()
         }, 10000)
       })
@@ -1224,7 +1243,7 @@ Item {
         say(probe.reason === "duplicate" ? "Already in " + cat.name : "Could not save", false)
         return
       }
-      root.jobs.push({ kind: "save", src: t.path, name: name, catId: catId, catName: cat.name, clip: clip, t: t, say: say })
+      root.jobs.push({ kind: "save", src: t.path, name: name, catId: catId, catName: cat.name, clip: clip, say: say })
       return
     }
     clip.type = "text"
@@ -1588,52 +1607,38 @@ Item {
       id: cap
       property var finished: null
       property var deadlineTimer: null
-      property bool settled: false
       property bool gotExit: false
       property bool gotStream: false
       property int exitCode: -1
       property string out: ""
 
-      property bool expired: false
-
-      // Tells the caller the result, once.
-      function deliver(ok, text) {
-        if (settled) return
-        settled = true
-        if (deadlineTimer) deadlineTimer.destroy()
-        var f = finished
-        finished = null
-        if (f) f(ok, text === undefined ? "" : text)
+      property var gate: Grab.makeProcessGate(function(ok, text) {
+        if (cap.deadlineTimer) cap.deadlineTimer.destroy()
+        var f = cap.finished
+        cap.finished = null
+        if (f) f(ok, text)
+      })
+      function act(actions) {
+        for (var i = 0; i < actions.length; i++) {
+          var a = actions[i]
+          if (a === "sigterm") cap.running = false
+          else if (a === "startGrace") graceTimer.start()
+          else if (a === "sigkill") { if (typeof cap.signal === "function" && cap.running) cap.signal(9) }
+          else if (a === "startFinal") finalTimer.start()
+          else if (a === "destroy") cap.destroy()
+        }
       }
-      function settle(ok, text) {
-        deliver(ok, text)
-        destroy()
-      }
-      // The deadline: tell the caller it failed, ask the process to stop (SIGTERM, so
-      // its own cleanup runs), and keep this object alive until it has really exited;
-      // a hard kill follows after a short grace. Destroying it at once would kill the
-      // helper outright and skip that cleanup.
-      function expire() {
-        if (expired) return
-        expired = true
-        deliver(false, "")
-        if (!running) { destroy(); return }
-        running = false
-        graceTimer.start()
-      }
+      function expire() { act(gate.deadline()) }
       property Timer graceTimer: Timer {
         interval: 1500
-        onTriggered: {
-          if (typeof cap.signal === "function" && cap.running) cap.signal(9)
-          cap.finalTimer.start()
-        }
+        onTriggered: cap.act(cap.gate.graceElapsed())
       }
       property Timer finalTimer: Timer {
         interval: 1000
-        onTriggered: cap.destroy()
+        onTriggered: cap.act(cap.gate.finalElapsed())
       }
       function maybeSettle() {
-        if (gotExit && gotStream) settle(exitCode === 0, out)
+        if (gotExit && gotStream && gate.state() === "running") act(gate.exited(exitCode === 0, out))
       }
 
       stdout: StdioCollector {
@@ -1645,14 +1650,15 @@ Item {
         }
       }
       onExited: function(code, status) {
-        if (cap.expired) { cap.destroy(); return }
+        // After the deadline the exit itself is the answer; no need to wait for the stream.
+        if (cap.gate.state() !== "running") { cap.act(cap.gate.exited(false, "")); return }
         cap.exitCode = status === 0 ? code : -1
         cap.gotExit = true
         cap.maybeSettle()
       }
       // A process that fails to start emits no exit, only this.
       onRunningChanged: {
-        if (!running && !settled && !gotExit && !expired) Qt.callLater(function() { if (!cap.settled && !cap.gotExit) cap.settle(false, "") })
+        if (!running && !gotExit && gate.state() === "running") Qt.callLater(function() { if (!cap.gotExit) cap.act(cap.gate.failedToStart()) })
       }
     }
   }

@@ -428,14 +428,14 @@ test("XWayland windows never get the synthetic Ctrl+C: a missing or non-boolean 
 
 test("image files owned by a live picker or any queued or running save are never deleted", () => {
   const A = "a".repeat(64) + ".png", B = "b".repeat(64) + ".png", C = "c".repeat(64) + ".png"
-  const owned = G.ownedImageNames(A, [{ kind: "gc", names: [C] }, { kind: "save", name: B }, { kind: "sweep" }], { kind: "save", name: C })
+  const owned = G.ownedImageNames(A, [{ kind: "gc", names: [C] }, { kind: "save", name: B }, { kind: "sweep" }, { kind: "save", name: C }])
   assert.deepStrictEqual(Object.keys(owned).sort(), [A, B, C].sort())
-  assert.deepStrictEqual(G.ownedImageNames("", [], null), {})
-  assert.deepStrictEqual(G.ownedImageNames(null, null, { kind: "gc", names: [A] }), {})
+  assert.deepStrictEqual(G.ownedImageNames("", []), {})
+  assert.deepStrictEqual(G.ownedImageNames(null, null), {})
   // two captures of the same image share a name: a failed old save leaves the live picker's file alone
-  assert.deepStrictEqual(G.deletableImages([A], {}, G.ownedImageNames(A, [], null)), [])
-  assert.deepStrictEqual(G.deletableImages([A], {}, G.ownedImageNames("", [{ kind: "save", name: A }], null)), [])
-  assert.deepStrictEqual(G.deletableImages([A], {}, G.ownedImageNames("", [], null)), [A])
+  assert.deepStrictEqual(G.deletableImages([A], {}, G.ownedImageNames(A, [])), [])
+  assert.deepStrictEqual(G.deletableImages([A], {}, G.ownedImageNames("", [{ kind: "save", name: A }])), [])
+  assert.deepStrictEqual(G.deletableImages([A], {}, G.ownedImageNames("", [])), [A])
   // referenced, owned, malformed names are kept; the rest may go
   assert.deepStrictEqual(G.deletableImages([A, B, C, "../x.png", "note.txt"], { [A]: true }, { [B]: true }), [C])
   assert.deepStrictEqual(G.deletableImages([], {}, {}), [])
@@ -492,7 +492,7 @@ function world() {
     w.log.push("start " + job.kind + (job.names ? ":" + job.names.join(",") : ""))
     const later = fn => setImmediate(fn)
     if (job.kind === "grab") {
-      later(() => { w.files.add(job.name); w.live = job.name; w.log.push("staged " + job.name); done() })
+      later(() => { const out = G.grabOutcome(false, { kind: "image", name: job.name }); if (out.openPicker) { w.files.add(job.name); w.live = job.name; w.log.push("staged " + job.name) } done() })
     } else if (job.kind === "save") {
       later(() => {
         if (job.fail) { w.log.push("save failed " + job.name); w.q.push({ kind: "gc", names: [job.name] }) }
@@ -502,14 +502,14 @@ function world() {
     } else if (job.kind === "gc") {
       later(() => { // the lookup finished: read ownership now
         const used = {}; w.refs.forEach(n => used[n] = true)
-        const del = G.deletableImages(job.names, used, G.ownedImageNames(w.live, w.q.pending(), null))
+        const del = G.deletableImages(job.names, used, G.ownedImageNames(w.live, w.q.pending()))
         later(() => { del.forEach(n => w.files.delete(n)); w.log.push("gc deleted " + del.join(",")); done() })
       })
     } else if (job.kind === "sweep") {
       later(() => {
         const used = {}; w.refs.forEach(n => used[n] = true)
-        const plan = G.sweepPlan(Array.from(w.files).sort(), used, G.ownedImageNames(w.live, w.q.pending(), null), 100)
-        later(() => { plan.del.forEach(n => w.files.delete(n)); w.log.push("sweep deleted " + plan.del.length); if (plan.more) w.q.pushSweepOnce(); done() })
+        const plan = G.sweepPlan(Array.from(w.files).sort(), used, G.ownedImageNames(w.live, w.q.pending()), 100)
+        later(() => { plan.del.forEach(n => w.files.delete(n)); w.log.push("sweep deleted " + plan.del.length); if (G.sweepAgain(plan, true)) w.q.pushSweepOnce(); done() })
       })
     }
   })
@@ -528,7 +528,6 @@ test("the queue runs one job at a time, in order, and a sweep is requested at mo
   pend.shift()(); assert.deepStrictEqual(order, ["start gc", "end gc", "start grab"])
   pend.shift()(); pend.shift()()
   assert.deepStrictEqual(order, ["start gc", "end gc", "start grab", "end grab", "start sweep", "end sweep"])
-  assert.strictEqual(q.running(), null)
   // a sweep that is already running does not count as waiting
   const q2 = G.makeQueue(() => {})
   q2.push({ kind: "sweep" })
@@ -594,6 +593,96 @@ test("the sweep reaches an orphan that sorts after 400 referenced files, and its
   await settle(); await settle()
   assert.strictEqual(w.files.size, 400)
   assert.deepStrictEqual(w.log.filter(l => l.startsWith("sweep deleted")), ["sweep deleted 100", "sweep deleted 100", "sweep deleted 50"])
+})
+
+test("a job that throws does not stop the queue, and the error is logged", async () => {
+  const log = [], ran = []
+  const q = G.makeQueue((job, done) => { ran.push(job.kind); if (job.kind === "boom") throw new Error("kaput"); done() }, { log: m => log.push(m) })
+  q.push({ kind: "boom" }); q.push({ kind: "after" })
+  assert.deepStrictEqual(ran, ["boom", "after"])
+  assert.ok(log.some(m => /boom job failed.*kaput/.test(m)))
+  // a throw after done was already called is harmless
+  const q2 = G.makeQueue((job, done) => { done(); throw new Error("late") }, { log: () => {} })
+  q2.push({ kind: "a" }); q2.push({ kind: "b" })
+})
+
+test("a job whose done never comes is finished by the per-job watchdog, and a late done is ignored", async () => {
+  const ran = [], log = []
+  let lateDone = null
+  const q = G.makeQueue((job, done) => { ran.push(job.kind); if (job.kind === "stuck") lateDone = done; else done() }, {
+    watchdogMs: 20, startTimer: (fn, ms) => { const h = setTimeout(fn, ms); return () => clearTimeout(h) }, log: m => log.push(m)
+  })
+  q.push({ kind: "stuck" }); q.push({ kind: "next" })
+  assert.deepStrictEqual(ran, ["stuck"])
+  await new Promise(r => setTimeout(r, 80))
+  assert.deepStrictEqual(ran, ["stuck", "next"])
+  assert.ok(log.some(m => /stuck job did not finish/.test(m)))
+  lateDone(); lateDone() // neither starts anything twice
+  q.push({ kind: "third" })
+  assert.deepStrictEqual(ran, ["stuck", "next", "third"])
+  // a job that finishes in time cancels its watchdog
+  let fired = 0
+  const q3 = G.makeQueue((job, done) => done(), { watchdogMs: 20, startTimer: (fn, ms) => { const h = setTimeout(() => { fired++; fn() }, ms); return () => clearTimeout(h) } })
+  q3.push({ kind: "quick" })
+  await new Promise(r => setTimeout(r, 60))
+  assert.strictEqual(fired, 0)
+})
+
+test("a process's result is delivered only after it has exited or the final kill timer ran, never at SIGTERM", () => {
+  const got = []
+  const g = G.makeProcessGate((ok, extra) => got.push([ok, extra]))
+  assert.deepStrictEqual(g.deadline(), ["sigterm", "startGrace"])
+  assert.deepStrictEqual(got, [], "not at the moment SIGTERM is sent")
+  assert.deepStrictEqual(g.deadline(), [])
+  assert.deepStrictEqual(g.exited(true, "late output"), ["destroy"])
+  assert.deepStrictEqual(got, [[false, ""]], "an exit after the deadline is a failure")
+  g.finalElapsed(); g.exited(true, "x")
+  assert.strictEqual(got.length, 1, "delivered once")
+  // never exits: grace, SIGKILL, then the final timer delivers
+  const got2 = []
+  const g2 = G.makeProcessGate((ok, extra) => got2.push([ok, extra]))
+  g2.deadline()
+  assert.deepStrictEqual(g2.graceElapsed(), ["sigkill", "startFinal"])
+  assert.deepStrictEqual(got2, [])
+  assert.deepStrictEqual(g2.finalElapsed(), ["destroy"])
+  assert.deepStrictEqual(got2, [[false, ""]])
+  // a normal exit, and a process that never started
+  const got3 = []
+  const g3 = G.makeProcessGate((ok, extra) => got3.push([ok, extra]))
+  g3.exited(true, "out")
+  assert.deepStrictEqual(got3, [[true, "out"]])
+  const got4 = []
+  const g4 = G.makeProcessGate((ok) => got4.push(ok))
+  assert.deepStrictEqual(g4.failedToStart(), ["destroy"]); assert.deepStrictEqual(got4, [false])
+  assert.deepStrictEqual(g4.deadline(), [])
+})
+
+test("a job waiting on a timed-out process cannot finish before that process is gone", async () => {
+  // the queue's done is called from the gate's delivery: a later job (a re-stage) starts only after it
+  const order = []
+  let gate = null
+  const q = G.makeQueue((job, done) => {
+    if (job.kind === "rm") { gate = G.makeProcessGate(() => { order.push("rm gone"); done() }); gate.deadline(); order.push("rm sigterm") }
+    else { order.push("start " + job.kind); done() }
+  })
+  q.push({ kind: "rm" }); q.push({ kind: "grab" })
+  assert.deepStrictEqual(order, ["rm sigterm"])
+  gate.exited(false)
+  assert.deepStrictEqual(order, ["rm sigterm", "rm gone", "start grab"])
+})
+
+test("a sweep queues another only when more remain and its delete step worked", () => {
+  assert.strictEqual(G.sweepAgain({ del: [1], more: true }, true), true)
+  assert.strictEqual(G.sweepAgain({ del: [1], more: true }, false), false)
+  assert.strictEqual(G.sweepAgain({ del: [1], more: false }, true), false)
+  assert.strictEqual(G.sweepAgain(null, true), false)
+})
+
+test("a grab result is dropped, and its image cleaned up, if the main panel opened meanwhile", () => {
+  assert.deepStrictEqual(G.grabOutcome(false, { kind: "image", name: "x" }), { openPicker: true, cleanup: false })
+  assert.deepStrictEqual(G.grabOutcome(true, { kind: "image", name: "x" }), { openPicker: false, cleanup: true })
+  assert.deepStrictEqual(G.grabOutcome(true, { kind: "text", text: "t" }), { openPicker: false, cleanup: false })
+  assert.deepStrictEqual(G.grabOutcome(true, null), { openPicker: false, cleanup: false })
 })
 
 Promise.all(pending).then(() => console.log(passed + " passed" + (process.exitCode ? ", some FAILED" : "")))

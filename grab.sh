@@ -33,44 +33,58 @@ text_limit=1048576    # 1 MiB: the largest text clip the plugin saves
 image_limit=8388608   # 8 MiB
 if [[ $mode == primary ]]; then deadline=${OMAPEGUI_GRAB_DEADLINE:-4}; else deadline=${OMAPEGUI_GRAB_DEADLINE:-6}; fi
 runtime=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
-tmp=$(mktemp "${runtime%/}/omapegui-grab.XXXXXX") || exit 1
-aux=$(mktemp "${runtime%/}/omapegui-grab-aux.XXXXXX") || { rm -f -- "$tmp"; exit 1; }
+tmp=""
+aux=""
 ev=""
 staged=""
 bg=()
 
-# Parent first, then the children it had: a timer subshell must be dead before its
-# sleep is, or it would go on to its next command (the TERM it sends us).
-killtree() {
-  local p=$1 c kids
-  kids=$(pgrep -P "$p" 2>/dev/null)
-  kill "$p" 2>/dev/null
-  for c in $kids; do killtree "$c"; done
+# Every pid under the given ones, each parent before its children.
+descendants() {
+  local p c
+  for p in "$@"; do
+    echo "$p"
+    for c in $(pgrep -P "$p" 2>/dev/null); do descendants "$c"; done
+  done
 }
 # Cleanup is not interruptible: it ignores TERM, INT and HUP (the deadline timer's TERM
-# included), cannot be entered twice, ends the timer and every child, reaps them, and only
-# then removes the temp files.
+# included) and cannot be entered twice. It asks the timer, the watcher and every other
+# child to stop (parents first, so the timer is gone before its sleep is), gives them half
+# a second, kills what is left, reaps them, and only then removes the temp files. The
+# traps are set before any temp file exists, so nothing is ever left without them.
 cleanup() {
   trap '' TERM INT HUP
   trap - EXIT
-  local p
-  for p in ${bg[@]+"${bg[@]}"}; do killtree "$p"; done
+  local all p
+  all=$(descendants ${bg[@]+"${bg[@]}"})
+  for p in $all; do kill -TERM "$p" 2>/dev/null; done
+  sleep 0.5
+  for p in $all; do kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null; done
   for p in ${bg[@]+"${bg[@]}"}; do wait "$p" 2>/dev/null; done
   rm -f -- "$tmp" "$aux" "$ev" "$staged"
 }
 trap cleanup EXIT
 trap 'trap "" TERM INT HUP; exit 1' TERM INT HUP
 
+tmp=$(mktemp "${runtime%/}/omapegui-grab.XXXXXX") || exit 1
+aux=$(mktemp "${runtime%/}/omapegui-grab-aux.XXXXXX") || exit 1
+
 # The inner deadline: this script terminates itself well before the plugin's own.
 ( sleep "$deadline"; kill -TERM $$ ) >/dev/null 2>&1 &
 bg+=($!)
 
 # nap SECONDS: a wait that a signal interrupts at once.
-nap() { sleep "$1" & local p=$!; bg+=($p); wait $p 2>/dev/null; }
+# forget PID: drop a finished child from the list, so cleanup never signals a recycled pid.
+forget() {
+  local keep=() q
+  for q in ${bg[@]+"${bg[@]}"}; do [[ $q != "$1" ]] && keep+=("$q"); done
+  bg=(${keep[@]+"${keep[@]}"})
+}
+nap() { sleep "$1" & local p=$!; bg+=($p); wait $p 2>/dev/null; forget $p; }
 # run_bg CMD...: a background command waited for, so a signal is never held back by it.
-run_bg() { "$@" & local p=$!; bg+=($p); wait $p; }
+run_bg() { "$@" & local p=$!; bg+=($p); wait $p; local st=$?; forget $p; return $st; }
 # capture_to FILE CMD...: its output into FILE, same way.
-capture_to() { local out=$1; shift; "$@" >"$out" 2>/dev/null & local p=$!; bg+=($p); wait $p; }
+capture_to() { local out=$1; shift; "$@" >"$out" 2>/dev/null & local p=$!; bg+=($p); wait $p; local st=$?; forget $p; return $st; }
 
 none() { echo "OMAPEGUI-GRAB kind=none reason=$1"; exit 0; }
 
@@ -85,6 +99,7 @@ read_capped() {
   bg+=($p)
   wait $p
   st=$?
+  forget $p
   size=$(wc -c <"$tmp") || return 1
   # Over the limit counts as an answer whatever wl-paste said about the closed pipe.
   (( size > limit )) && return 0

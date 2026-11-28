@@ -31,6 +31,12 @@ for d in "$state" "$images"; do
   chmod -- 700 "$d" || exit 6
 done
 
+# Leftovers of an interrupted grab or save: regular files with those temp names, more than a
+# minute old, in the two folders only. find does not follow symlinks and -type f skips them.
+for d in "$state" "$images"; do
+  find "$d" -maxdepth 1 -type f \( -name '.grab.*' -o -name '.save.*' \) -mmin +1 -exec rm -f -- {} + 2>/dev/null
+done
+
 for f in categories.json times.json salt; do
   p="$state/$f"
   [[ -L $p ]] && exit 5

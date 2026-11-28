@@ -133,6 +133,25 @@ rm "$S/images/$H.png"
 mkdir "$S/images/$H.png"; chk "destination is a directory -> refused" 1 "$P/img-save.sh" "$STOCK/$H.png" "$H.png"; rmdir "$S/images/$H.png"
 printf 'OLD' > "$S/images/$H.png"; chk "destination is an existing regular file -> replaced" 0 "$P/img-save.sh" "$STOCK/$H.png" "$H.png"
 [[ $(cat "$S/images/$H.png") == PNGDATA ]] && ok "replaced with the new copy" || bad "not replaced"
+echo "---- setup.sh removes old temp files only"
+"$P/setup.sh" >/dev/null
+OLD=$(date -v-5M +%Y%m%d%H%M 2>/dev/null || date -d '5 minutes ago' +%Y%m%d%H%M)
+mkdir -p "$T/outside"; echo precious > "$T/outside/target"
+for d in "$S" "$S/images"; do
+  echo a > "$d/.grab.old1"; echo a > "$d/.save.old2"; touch -t "$OLD" "$d/.grab.old1" "$d/.save.old2"
+  echo a > "$d/.grab.new1"                       # too young
+  echo a > "$d/.other.old3"; touch -t "$OLD" "$d/.other.old3"   # other name
+  ln -s "$T/outside/target" "$d/.grab.link"      # a symlink with a temp name
+done
+echo a > "$S/images/keep.png"; touch -t "$OLD" "$S/images/keep.png"
+"$P/setup.sh" >/dev/null; rc=$?
+[[ $rc == 0 ]] && ok "setup still succeeds" || bad "setup rc $rc"
+gone=1; for d in "$S" "$S/images"; do [[ -e $d/.grab.old1 || -e $d/.save.old2 ]] && gone=0; done
+(( gone )) && ok "old .grab.* and .save.* files are removed from both folders" || bad "old temp files remain"
+kept=1; for d in "$S" "$S/images"; do [[ -e $d/.grab.new1 && -e $d/.other.old3 && -L $d/.grab.link ]] || kept=0; done
+(( kept )) && ok "young temp files, other names and symlinks are left alone" || bad "something else was removed"
+[[ $(cat "$T/outside/target") == precious && -e $S/images/keep.png ]] && ok "nothing outside or unrelated was touched" || bad "collateral damage"
+rm -f "$S"/.grab.* "$S"/.other.* "$S/images"/.grab.* "$S/images"/.other.* "$S/images/keep.png"
 echo "---- grab.sh (stub wl-paste, hyprctl, timeout)"
 "$P/setup.sh" >/dev/null
 W="$T/wl"; mkdir -p "$W"
