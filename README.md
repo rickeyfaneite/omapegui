@@ -132,7 +132,7 @@ omarchy-shell io.github.rickeyfaneite.omapegui openSettings
 
 ## Copy to category
 
-Select something in any app, run the command, and a small picker lists your categories. Type to filter, move with the arrow keys, press Enter to choose, Esc to cancel (a click works too). The item is saved into the category as its own copy, with the same limits and checks as Save to category, and it is also left on the regular clipboard. The picker says "Saved to <category>" and closes. "New category…" at the end of the list creates one on the spot.
+Select something in any app, run the command, and a small picker lists your categories. It shows what will be saved (the first lines of the text, or the image) and where it came from: "Selection" for highlighted text, "Copied" for something the app just copied. Type to filter, move with the arrow keys, press Enter to choose, Esc to cancel (a click works too). The item is saved into the category as its own copy, with the same limits and checks as Save to category, and it is also left on the regular clipboard. The picker says "Saved to <category>" and closes. "New category…" at the end of the list creates one on the spot.
 
 ```bash
 omarchy-shell io.github.rickeyfaneite.omapegui saveToCategory
@@ -146,11 +146,13 @@ o.bind("SUPER + CTRL + K", "OmaPegui: copy to category", "omarchy-shell io.githu
 
 Where the item comes from:
 
-1. The plugin sends Ctrl+C to the focused window and waits briefly. If the clipboard changed, that is the item: text, or an image (PNG, JPEG, WebP or GIF).
-2. In a terminal, Ctrl+C would interrupt the running program, so nothing is sent: the highlighted text (the PRIMARY selection) is used. A terminal is recognised by the window class: `alacritty`, `Alacritty`, `kitty`, `foot`, `footclient`, `ghostty`, `com.mitchellh.ghostty`, `wezterm`, `org.wezfurlong.wezterm`.
-3. If Ctrl+C changed nothing (the same text was already on the clipboard, or the app does not copy), the PRIMARY selection is used. With nothing selected the picker says "Nothing selected" and saves nothing.
+1. The PRIMARY selection (highlighted text) is used first. It needs no keystroke, so it works in terminals and in any app that fills it.
+2. If nothing is highlighted, and only if the focused window is a known GUI app, the plugin sends Ctrl+C to that exact window and uses the clipboard if the app replaced it. The window is inspected when the command starts, must still have focus at the moment of sending, and receives both halves of the key by address; if focus moved, nothing is sent. If the clipboard was not replaced, the picker says "Nothing new copied" and saves nothing.
+3. Any other window, an unreadable window, or an empty class gets no keystroke, and the picker says "Nothing selected".
 
-Ctrl+C is sent with Hyprland's own key-state dispatcher, the way Omarchy's universal copy does, so it still works when the keys that triggered it are held down. There is no extra daemon: the command is handled by the plugin that is already loaded.
+The known GUI apps are browsers (Chromium, Chrome, Brave, Firefox and relatives), Claude Desktop, Obsidian, common file managers, editors and document viewers; terminals are never on the list. To allow another app, add its window class (as `hyprctl activewindow` shows it) to the optional `ctrlCClasses` array in OmaPegui's entry in `~/.config/omarchy/shell.json`: up to 50 plain strings of at most 80 characters, anything else is ignored.
+
+Text over 1 MiB and images over 8 MiB are refused ("Too large"). An image that was picked up but not saved is removed again.
 
 ## Privacy and security
 

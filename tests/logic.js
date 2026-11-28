@@ -193,7 +193,7 @@ test("terminal windows are recognised by class, not Ctrl+C-able apps", () => {
 })
 
 test("the grab helper's answer is read strictly", () => {
-  assert.deepStrictEqual(G.parseGrab("OMAPEGUI-GRAB kind=text src=primary\nhello\nworld"), { kind: "text", src: "primary", mime: "text/plain", name: "", text: "hello\nworld" })
+  assert.deepStrictEqual(G.parseGrab("OMAPEGUI-GRAB kind=text src=primary\nhello\nworld"), { kind: "text", src: "primary", mime: "text/plain", name: "", text: "hello\nworld", reason: "" })
   assert.strictEqual(G.parseGrab("OMAPEGUI-GRAB kind=text src=clipboard\n   \n").kind, "none")
   assert.strictEqual(G.parseGrab("OMAPEGUI-GRAB kind=none").kind, "none")
   const good = "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=" + "a".repeat(64) + ".png"
@@ -222,7 +222,7 @@ test("the picker describes what it is about to save on one short line", () => {
   assert.ok(G.describe({ kind: "text", text: "x".repeat(200) }).length <= 48)
 })
 
-const DEF = { size: "standard", cardLimit: 100, openOn: "history" }
+const DEF = { size: "standard", cardLimit: 100, openOn: "history", ctrlCClasses: [] }
 
 test("settings: anything that is not an object gives the defaults", () => {
   for (const v of [null, undefined, [], "x", 5, true, {}]) assert.deepStrictEqual(S.normalize(v), DEF)
@@ -311,7 +311,7 @@ test("settings: a literal __proto__ key is just an unknown key", () => {
   assert.strictEqual(r.readable, true)
   assert.deepStrictEqual(Object.keys(r.entry).sort(), ["__proto__", "cardLimit", "id"])
   // it does not act as settings
-  assert.deepStrictEqual(S.normalize(r.entry), { size: "standard", cardLimit: 200, openOn: "history" })
+  assert.deepStrictEqual(S.normalize(r.entry), { size: "standard", cardLimit: 200, openOn: "history", ctrlCClasses: [] })
   assert.deepStrictEqual(S.normalize(JSON.parse('{"__proto__":{"size":"large"}}')), DEF)
   // saving another setting keeps it exactly as it was, and does not flatten it into top-level keys
   const w = S.mergeForWrite(r.entry, { size: "compact" })
@@ -374,6 +374,76 @@ test("About: the parent owns the link cursor, and the Marketplace link is the pl
   assert.ok(/onHoveredIndex/.test(view) && !/onCursorChanged/.test(view))
   assert.ok(about.includes("https://plugins.omarchy.org/plugin.html?id=io.github.rickeyfaneite.omapegui"))
   assert.ok(about.includes('sub: "plugins.omarchy.org"') && about.includes("\\u{f0a66}"))
+})
+
+test("Ctrl+C fails closed: only allowlisted classes, never terminals, unknown or empty classes", () => {
+  for (const c of ["chromium", "Chromium", "firefox", "Claude", "org.gnome.Nautilus", "code", "okular"]) assert.strictEqual(G.ctrlCAllowed(c, []), true, c)
+  for (const c of ["foot", "Alacritty", "kitty", "ghostty", "wezterm", "workterm", "clipstrip.qa", "", "   ", "x".repeat(300), undefined, null, 5, {}, []])
+    assert.strictEqual(G.ctrlCAllowed(c, []), false, String(c))
+  for (const t of G.terminalClasses) assert.strictEqual(G.defaultCtrlCClasses.indexOf(t), -1, t)
+})
+
+test("Ctrl+C: a class the owner adds is allowed, bad extras are ignored", () => {
+  assert.strictEqual(G.ctrlCAllowed("workterm", ["workterm"]), true)
+  assert.strictEqual(G.ctrlCAllowed("WorkTerm", ["workterm"]), true)
+  assert.strictEqual(G.ctrlCAllowed("other", ["workterm"]), false)
+  assert.strictEqual(G.ctrlCAllowed("x", [5, null, {}, ["x"]]), false)
+  assert.strictEqual(G.ctrlCAllowed("x", "x"), false)
+  assert.strictEqual(G.ctrlCAllowed("", [""]), false)
+})
+
+test("the active window answer is read strictly, and a bad one means no Ctrl+C", () => {
+  const ok = G.parseActiveWindow('{"address":"0x55f5","class":"firefox","title":"t"}')
+  assert.deepStrictEqual(ok, { address: "0x55f5", cls: "firefox" })
+  for (const bad of ["", "{}", "[]", "null", "not json", '{"address":"55f5","class":"firefox"}', '{"address":"0xZZ","class":"x"}', '{"address":5}', undefined])
+    assert.strictEqual(G.parseActiveWindow(bad), null, String(bad))
+  assert.deepStrictEqual(G.parseActiveWindow('{"address":"0xab"}'), { address: "0xab", cls: "" })
+  assert.strictEqual(G.decide(null, ["x"]).ctrlC, false)
+  assert.strictEqual(G.decide(G.parseActiveWindow("garbage"), ["x"]).ctrlC, false)
+  assert.strictEqual(G.decide(G.parseActiveWindow('{"address":"0xab"}'), ["x"]).ctrlC, false)
+  assert.strictEqual(G.decide(G.parseActiveWindow('{"address":"0xab","class":"foot"}'), []).ctrlC, false)
+  assert.deepStrictEqual(G.decide(G.parseActiveWindow('{"address":"0xab","class":"chromium"}'), []), { ctrlC: true, address: "0xab" })
+  assert.deepStrictEqual(G.decide(G.parseActiveWindow('{"address":"0xab","class":"workterm"}'), ["workterm"]), { ctrlC: true, address: "0xab" })
+})
+
+test("settings: ctrlCClasses keeps plain short strings, at most 50, and ignores the rest", () => {
+  assert.deepStrictEqual(S.normalize({ ctrlCClasses: ["a", "b"] }).ctrlCClasses, ["a", "b"])
+  assert.deepStrictEqual(S.normalize({ ctrlCClasses: ["a", 5, null, {}, [], "", "   ", "x".repeat(81), "bad\nname", "ok"] }).ctrlCClasses, ["a", "ok"])
+  assert.strictEqual(S.normalize({ ctrlCClasses: ["x".repeat(80)] }).ctrlCClasses.length, 1)
+  assert.strictEqual(S.normalize({ ctrlCClasses: Array.from({ length: 80 }, (_, i) => "c" + i) }).ctrlCClasses.length, 50)
+  for (const v of ["a", 5, null, {}, undefined]) assert.deepStrictEqual(S.normalize({ ctrlCClasses: v }).ctrlCClasses, [])
+  assert.deepStrictEqual(S.normalize({}).ctrlCClasses, [])
+  // it is kept untouched when other settings are saved, and never written by default
+  const w = S.mergeForWrite({ id: "p", ctrlCClasses: ["workterm"] }, { size: "compact" })
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(w)), { ctrlCClasses: ["workterm"], size: "compact" })
+  assert.deepStrictEqual(S.knownKeys({ ctrlCClasses: ["a"] }).ctrlCClasses, ["a"])
+})
+
+test("a finished save acts on its own item, and touches the picker or clipboard only if still current", () => {
+  const text = { kind: "text", src: "primary" }
+  const image = { kind: "image", src: "clipboard", name: "a".repeat(64) + ".png" }
+  assert.deepStrictEqual(G.resultActions(true, text, 3, 3), { ui: true, copyToClipboard: true, cleanupImage: false })
+  assert.deepStrictEqual(G.resultActions(true, text, 3, 4), { ui: false, copyToClipboard: false, cleanupImage: false })
+  assert.deepStrictEqual(G.resultActions(true, { kind: "text", src: "clipboard" }, 3, 3), { ui: true, copyToClipboard: false, cleanupImage: false })
+  assert.deepStrictEqual(G.resultActions(true, image, 3, 3), { ui: true, copyToClipboard: false, cleanupImage: false })
+  // an old failed image save cleans up its own file, and nothing else
+  assert.deepStrictEqual(G.resultActions(false, image, 3, 9), { ui: false, copyToClipboard: false, cleanupImage: true })
+  assert.deepStrictEqual(G.resultActions(false, text, 3, 3), { ui: true, copyToClipboard: false, cleanupImage: false })
+  assert.deepStrictEqual(G.resultActions(false, null, 3, 3), { ui: true, copyToClipboard: false, cleanupImage: false })
+})
+
+test("the picker names the source, the nothing-to-save cases, and previews the first lines", () => {
+  assert.strictEqual(G.sourceLabel({ src: "primary" }), "Selection")
+  assert.strictEqual(G.sourceLabel({ src: "clipboard" }), "Copied")
+  assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=unchanged")), "Nothing new copied")
+  assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=toolarge")), "Too large (1 MiB max)")
+  assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=empty")), "Nothing selected")
+  assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=changed")), "Nothing selected")
+  assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none")), "Nothing selected")
+  assert.strictEqual(G.noneMessage(null), "Could not read the selection")
+  assert.strictEqual(G.previewLines({ kind: "text", text: "one\n\n two\nthree\nfour" }, 3, 40), "one\n two\nthree")
+  assert.strictEqual(G.previewLines({ kind: "text", text: "x".repeat(100) }, 3, 10), "x".repeat(9) + "…")
+  assert.strictEqual(G.previewLines({ kind: "image" }, 3, 10), "")
 })
 
 console.log(passed + " passed" + (process.exitCode ? ", some FAILED" : ""))

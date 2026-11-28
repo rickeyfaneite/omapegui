@@ -1,8 +1,23 @@
 // The pure parts of "copy to category": which windows are terminals, how the
 // helper's answer is read, and what the picker lists.
 
-// Window classes where Ctrl+C would interrupt the program, so the highlighted
-// text (the PRIMARY selection) is used instead. Compared exactly, ignoring case.
+// Synthetic Ctrl+C is only ever sent to a window whose class is on an explicit list
+// of known GUI apps (plus any classes the owner adds with ctrlCClasses in settings).
+// Anything else, an unreadable window, or an empty class gets no keystroke at all.
+// Classes are compared exactly, ignoring case. No terminals are on the default list:
+// there Ctrl+C interrupts the running program.
+var defaultCtrlCClasses = [
+  "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "brave-browser", "brave",
+  "firefox", "org.mozilla.firefox", "librewolf", "vivaldi-stable", "microsoft-edge",
+  "claude", "com.anthropic.claude", "obsidian", "slack", "discord", "zoom",
+  "org.gnome.nautilus", "nautilus", "thunar", "org.kde.dolphin", "dolphin", "pcmanfm", "nemo", "org.gnome.nemo",
+  "code", "code-oss", "vscodium", "org.gnome.gedit", "gedit", "org.kde.kate", "kate", "sublime_text",
+  "org.gnome.texteditor", "typora", "libreoffice-writer", "libreoffice-calc", "libreoffice-impress", "soffice",
+  "org.gnome.evince", "evince", "org.kde.okular", "okular", "org.gnome.eog", "eog", "org.gnome.papers"
+]
+
+// Window classes where Ctrl+C would interrupt the program. Kept for documentation and
+// tests; they are never on the Ctrl+C list unless the owner adds them on purpose.
 var terminalClasses = [
   "alacritty", "kitty", "foot", "footclient", "ghostty", "wezterm",
   "com.mitchellh.ghostty", "org.wezfurlong.wezterm"
@@ -13,10 +28,54 @@ function isTerminal(windowClass) {
   return c !== "" && terminalClasses.indexOf(c) >= 0
 }
 
+// The active window as hyprctl -j activewindow reports it: { address, cls } or null
+// when the answer is missing, malformed, or has no usable address.
+function parseActiveWindow(text) {
+  var d
+  try { d = JSON.parse(String(text === undefined || text === null ? "" : text)) } catch (e) { return null }
+  if (d === null || typeof d !== "object" || Array.isArray(d)) return null
+  var address = typeof d.address === "string" ? d.address : ""
+  if (!/^0x[0-9a-fA-F]{1,16}$/.test(address)) return null
+  var cls = typeof d["class"] === "string" ? d["class"] : ""
+  return { address: address, cls: cls }
+}
+
+// Whether a synthetic Ctrl+C may be sent to a window of this class. Fails closed:
+// no class, a class that is not a plain short string, or one not on the lists.
+function ctrlCAllowed(cls, extra) {
+  if (typeof cls !== "string") return false
+  var c = cls.trim().toLowerCase()
+  if (c === "" || c.length > 200) return false
+  if (defaultCtrlCClasses.indexOf(c) >= 0) return true
+  if (Array.isArray(extra)) {
+    for (var i = 0; i < extra.length; i++) if (typeof extra[i] === "string" && extra[i].trim().toLowerCase() === c) return true
+  }
+  return false
+}
+
+// What to do for a given inspection: the PRIMARY selection is always tried first
+// (no keystroke); Ctrl+C, bound to the inspected window, only as a fallback and only
+// when that window is allowed.
+function decide(inspection, extra) {
+  if (!inspection || typeof inspection.address !== "string") return { ctrlC: false, address: "" }
+  return { ctrlC: ctrlCAllowed(inspection.cls, extra), address: inspection.address }
+}
+
+// What a finished save may touch. A callback acts on its own captured item; it
+// touches the picker or the clipboard only while its picker is still the current one.
+function resultActions(ok, item, gen, currentGen) {
+  var current = gen === currentGen
+  return {
+    ui: current,
+    copyToClipboard: !!(ok && current && item && item.kind === "text" && item.src === "primary"),
+    cleanupImage: !!(!ok && item && item.kind === "image")
+  }
+}
+
 // The helper (grab.sh) answers with one header line, then, for text, the text:
 //   OMAPEGUI-GRAB kind=text src=primary
 //   OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=<64 hex>.png
-//   OMAPEGUI-GRAB kind=none
+//   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed
 // Returns { kind, src, mime, name, text } or null when it is not that shape.
 var imageNamePattern = /^[0-9a-f]{32,64}\.(png|jpg|webp|gif)$/
 var imageMimes = ["image/png", "image/jpeg", "image/webp", "image/gif"]
@@ -34,14 +93,18 @@ function parseGrab(output) {
     if (eq > 0) fields[parts[i].substring(0, eq)] = parts[i].substring(eq + 1)
   }
   var src = fields.src === "primary" ? "primary" : "clipboard"
-  if (fields.kind === "none") return { kind: "none", src: src, mime: "", name: "", text: "" }
+  var none = function(reason) { return { kind: "none", src: src, mime: "", name: "", text: "", reason: reason } }
+  if (fields.kind === "none") {
+    var r = fields.reason
+    return none(r === "unchanged" || r === "toolarge" || r === "changed" ? r : "empty")
+  }
   if (fields.kind === "text") {
-    if (body.trim() === "") return { kind: "none", src: src, mime: "", name: "", text: "" }
-    return { kind: "text", src: src, mime: "text/plain", name: "", text: body }
+    if (body.trim() === "") return none("empty")
+    return { kind: "text", src: src, mime: "text/plain", name: "", text: body, reason: "" }
   }
   if (fields.kind === "image") {
     if (!imageNamePattern.test(String(fields.name || "")) || imageMimes.indexOf(String(fields.mime || "")) < 0) return null
-    return { kind: "image", src: src, mime: fields.mime, name: fields.name, text: "" }
+    return { kind: "image", src: src, mime: fields.mime, name: fields.name, text: "", reason: "" }
   }
   return null
 }
@@ -61,6 +124,29 @@ function pickerItems(categories, query, colorOf) {
   return items
 }
 
+// Where an item came from, for the picker: the highlighted text, or what the app copied.
+function sourceLabel(item) {
+  if (!item) return ""
+  return item.src === "primary" ? "Selection" : "Copied"
+}
+
+// The message for a helper answer that has nothing to save.
+function noneMessage(g) {
+  if (!g) return "Could not read the selection"
+  if (g.reason === "unchanged") return "Nothing new copied"
+  if (g.reason === "toolarge") return "Too large (1 MiB max)"
+  return "Nothing selected"
+}
+
+// The first lines of a text item, for the picker's preview.
+function previewLines(item, maxLines, maxChars) {
+  if (!item || item.kind === "image") return ""
+  var lines = String(item.text || "").split("\n")
+  var out = []
+  for (var i = 0; i < lines.length && out.length < maxLines; i++) if (lines[i].trim() !== "") out.push(lines[i].length > maxChars ? lines[i].slice(0, maxChars - 1) + "…" : lines[i])
+  return out.join("\n")
+}
+
 // A short description of what is about to be saved, one line.
 function describe(item) {
   if (!item) return ""
@@ -70,5 +156,9 @@ function describe(item) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { isTerminal: isTerminal, terminalClasses: terminalClasses, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe }
+  module.exports = {
+    isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage,
+    previewLines: previewLines, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
+  }
 }

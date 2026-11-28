@@ -288,7 +288,9 @@ Item {
   property var pickScreen: null
   readonly property var pickListItems: Grab.pickerItems(root.store.categories, root.pickFilter, root.catColor)
 
-  // Reads the selection (Ctrl+C, or PRIMARY in a terminal), then opens the picker.
+  // Reads the selection, then opens the picker. The PRIMARY selection (highlighted
+  // text) comes first and needs no keystroke. Ctrl+C is only a fallback, only for a
+  // window on the allowlist, and only to the window inspected when the command started.
   function startGrab() {
     if (root.grabBusy || root.pickOpen || root.opened) return "busy"
     if (!root.catsWritable) {
@@ -297,21 +299,35 @@ Item {
     }
     root.grabBusy = true
     root.runCapture(["hyprctl", "-j", "activewindow"], 2000, function(ok, text) {
-      var cls = ""
-      if (ok) { try { cls = String(JSON.parse(text)["class"] || "") } catch (e) { cls = "" } }
-      var mode = Grab.isTerminal(cls) ? "primary" : "copy"
-      root.runCapture([root.grabScript, mode], 5000, function(ok2, out) {
-        root.grabBusy = false
-        var g = ok2 ? Grab.parseGrab(out) : null
-        if (!g) root.openPicker(null, "Could not read the selection")
-        else if (g.kind === "none") root.openPicker(null, "Nothing selected")
-        else root.openPicker(g, "")
+      var decision = Grab.decide(ok ? Grab.parseActiveWindow(text) : null, root.settings.ctrlCClasses)
+      root.runCapture([root.grabScript, "primary"], 6000, function(ok1, out1) {
+        var g = ok1 ? Grab.parseGrab(out1) : null
+        if (g && g.kind !== "none") { root.grabBusy = false; root.openPicker(g, ""); return }
+        if (!g) { root.grabBusy = false; root.openPicker(null, "Could not read the selection"); return }
+        if (g.reason === "toolarge" || !decision.ctrlC) {
+          root.grabBusy = false
+          root.openPicker(null, Grab.noneMessage(g))
+          return
+        }
+        root.runCapture([root.grabScript, "copy", decision.address], 8000, function(ok2, out2) {
+          root.grabBusy = false
+          var c = ok2 ? Grab.parseGrab(out2) : null
+          if (!c) root.openPicker(null, "Could not read the selection")
+          else if (c.kind === "none") root.openPicker(null, Grab.noneMessage(c))
+          else root.openPicker(c, "")
+        })
       })
     })
     return "started"
   }
 
+  // Each picker has its own number. Anything that finishes later (an image save, a
+  // cleanup, the copy to the clipboard) acts on the item it captured, and touches
+  // the picker or the clipboard only if its number is still the current one.
+  property int pickGen: 0
+
   function openPicker(item, message) {
+    root.pickGen++
     themeFile.reload()
     root.pickScreen = root.focusedScreen()
     root.pickItem = item
@@ -330,9 +346,13 @@ Item {
   function closePicker() {
     pickTimer.stop()
     var item = root.pickItem
+    // Anything still pending from this picker is now out of date.
+    root.pickGen++
     root.pickOpen = false
     root.pickItem = null
     if (item && item.kind === "image" && !item.chosen) root.enqueueImageOp({ kind: "gc", names: [item.name] })
+    // Staged images nothing refers to (and no live picker holds) are removed.
+    root.enqueueImageOp({ kind: "sweep" })
   }
 
   function pickMove(delta) {
@@ -360,33 +380,37 @@ Item {
     var name = root.pickName.trim()
     if (!name) return
     if (root.store.categories.length >= Categories.maxCategories) {
-      root.pickResult("Up to " + Categories.maxCategories + " categories", false)
+      root.pickResult(null, root.pickGen, "Up to " + Categories.maxCategories + " categories", false)
       return
     }
     var id = root.createCategory(name, null)
-    if (!id) root.pickResult("Could not create the category", false)
+    if (!id) root.pickResult(null, root.pickGen, "Could not create the category", false)
     else root.pickSave(id)
   }
 
   function pickSave(catId) {
     var g = root.pickItem
     if (!g) return
+    var gen = root.pickGen
     g.chosen = true
     var isImage = g.kind === "image"
     var t = {
       entryType: isImage ? "image" : "text", text: g.text || "",
       path: isImage ? root.imagesDir + "/" + g.name : "", mime: g.mime
     }
-    root.saveTarget(t, catId, function(text, ok) { root.pickResult(text, ok) })
+    root.saveTarget(t, catId, function(text, ok) { root.pickResult(g, gen, text, ok) })
   }
 
-  // The outcome, shown in the picker for a moment, then it closes. What was
-  // selected stays on the regular clipboard: it already is there after Ctrl+C,
-  // and a PRIMARY selection is copied now that it has been saved.
-  function pickResult(text, ok) {
-    var g = root.pickItem
-    if (ok && g && g.kind === "text" && g.src === "primary") root.runCmd([root.putScript, "copy"], g.text, null, 5000)
-    if (!ok && g && g.kind === "image") root.enqueueImageOp({ kind: "gc", names: [g.name] })
+  // The outcome of a save, for the item it was started with. The picker shows it for
+  // a moment, then closes, and a selection that was only highlighted is copied to the
+  // clipboard now that it has been saved: both only while this picker is still the
+  // current one. A save that finishes after its picker was dismissed may clean up its
+  // own staged image and nothing else.
+  function pickResult(g, gen, text, ok) {
+    var act = Grab.resultActions(ok, g, gen, root.pickGen)
+    if (act.copyToClipboard) root.runCmd([root.putScript, "copy"], g.text, null, 5000)
+    if (act.cleanupImage) root.enqueueImageOp({ kind: "gc", names: [g.name] })
+    if (!act.ui) return
     root.pickMessage = text
     root.pickPhase = "msg"
     pickTimer.interval = ok ? 900 : 1600
@@ -1058,6 +1082,7 @@ Item {
     root.imageQueue = q
     root.imageBusy = true
     if (op.kind === "save") root.runImageSave(op)
+    else if (op.kind === "sweep") root.runImageSweep(op)
     else root.runImageGc(op)
   }
 
@@ -1085,19 +1110,48 @@ Item {
 
   // Removal of image files nothing refers to any more: checked again against the
   // category file as it is now, after the removal that queued this was saved.
-  function runImageGc(op) {
+  // Removal of image files nothing refers to: checked against the category file as it
+  // is now. A verifiably missing file means nothing is referenced; one that cannot be
+  // read, is too large or is malformed says nothing, so nothing is deleted then.
+  function withUsedImages(cb) {
     root.fileSize(root.categoriesPath, function(info) {
-      // A missing, unreadable or oversized file says nothing about what is used.
-      if (info.state !== "size" || info.size > root.maxFileBytes) { root.imageOpDone(); return }
+      if (info.state === "missing") { cb({}); return }
+      if (info.state !== "size" || info.size > root.maxFileBytes) { cb(null); return }
       var raw = root.readFresh(root.categoriesPath)
       var current = (raw === null || raw.length > ClipboardHistory.maxFileBytes) ? null : Categories.parse(raw)
-      if (current === null) { root.imageOpDone(); return }
-      var used = Categories.imagesInUse(current)
+      cb(current === null ? null : Categories.imagesInUse(current))
+    })
+  }
+
+  function runImageGc(op) {
+    root.withUsedImages(function(used) {
+      if (used === null) { root.imageOpDone(); return }
       // The helper takes bare file names and deletes only inside the plugin's folder.
       var gone = [root.imgRmScript]
       for (var i = 0; i < op.names.length; i++) if (!used[op.names[i]]) gone.push(op.names[i])
       if (gone.length === 1) { root.imageOpDone(); return }
       root.runCmd(gone, null, function(ok) { root.imageOpDone() }, 10000)
+    })
+  }
+
+  // Sweeps the images folder for files nothing refers to, other than the one a live
+  // picker holds. Skipped while a grab is in progress (it may be staging an image).
+  function runImageSweep(op) {
+    if (root.grabBusy) { root.imageOpDone(); return }
+    root.runCapture(["sh", "-c", "ls -1 -- \"$1\" 2>/dev/null", "sh", root.imagesDir], 5000, function(ok, text) {
+      if (!ok) { root.imageOpDone(); return }
+      root.withUsedImages(function(used) {
+        if (used === null || root.grabBusy) { root.imageOpDone(); return }
+        var live = (root.pickOpen && root.pickItem && root.pickItem.kind === "image") ? root.pickItem.name : ""
+        var gone = [root.imgRmScript]
+        var names = String(text).split("\n")
+        for (var i = 0; i < names.length && gone.length < 200; i++) {
+          var n = names[i]
+          if (Grab.imageNamePattern.test(n) && !used[n] && n !== live) gone.push(n)
+        }
+        if (gone.length === 1) { root.imageOpDone(); return }
+        root.runCmd(gone, null, function(ok2) { root.imageOpDone() }, 10000)
+      })
     })
   }
 
@@ -2731,7 +2785,7 @@ Item {
       BorderSurface {
         id: pickHead
         width: parent.width
-        height: root.pickPhase === "msg" ? Style.space(60) : Style.space(112)
+        height: root.pickPhase === "msg" ? Style.space(60) : Style.space(172)
         radius: root.cardRadius + Style.space(3)
         color: root.cardColor
         borderSpec: root.borderSpec
@@ -2753,21 +2807,58 @@ Item {
           textFormat: Text.PlainText
         }
 
+        // Where it came from: the highlighted text, or what the app just copied.
         Text {
           visible: root.pickPhase !== "msg"
+          anchors.right: parent.right
+          anchors.rightMargin: Style.space(16)
+          anchors.verticalCenter: pickTitle.verticalCenter
+          text: Grab.sourceLabel(root.pickItem)
+          color: root.accent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+          textFormat: Text.PlainText
+        }
+
+        // What will be saved: the first lines of the text, or the image.
+        Rectangle {
+          id: pickPreview
+          visible: root.pickPhase !== "msg" && !!root.pickItem
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.top: pickTitle.bottom
           anchors.leftMargin: Style.space(16)
           anchors.rightMargin: Style.space(16)
-          anchors.topMargin: Style.space(2)
-          text: Grab.describe(root.pickItem)
-          color: root.textColor
-          opacity: 0.55
-          elide: Text.ElideRight
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          textFormat: Text.PlainText
+          anchors.topMargin: Style.space(8)
+          height: Style.space(66)
+          radius: Style.space(8)
+          color: Util.alpha(root.textColor, 0.06)
+          clip: true
+
+          Text {
+            visible: !!root.pickItem && root.pickItem.kind !== "image"
+            anchors.fill: parent
+            anchors.margins: Style.space(8)
+            text: Grab.previewLines(root.pickItem, 3, 60)
+            color: root.textColor
+            opacity: 0.85
+            elide: Text.ElideRight
+            wrapMode: Text.NoWrap
+            font.family: root.monoFamily
+            font.pixelSize: Style.font.caption
+            textFormat: Text.PlainText
+          }
+
+          Image {
+            visible: !!root.pickItem && root.pickItem.kind === "image"
+            anchors.fill: parent
+            anchors.margins: Style.space(4)
+            source: (root.pickItem && root.pickItem.kind === "image") ? Util.fileUrl(root.imagesDir + "/" + root.pickItem.name) : ""
+            fillMode: Image.PreserveAspectFit
+            sourceSize.height: Style.space(120)
+            asynchronous: true
+          }
         }
 
         Rectangle {

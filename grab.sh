@@ -2,49 +2,71 @@
 # OmaPegui helper for "copy to category": get what the user has selected and
 # answer on stdout with one header line, then (for text) the text itself.
 #
-#   grab.sh copy      send Ctrl+C to the focused window; if the clipboard
-#                     changed, use it, otherwise use the PRIMARY selection
-#   grab.sh primary   use the PRIMARY selection only (for terminals, where
-#                     Ctrl+C would interrupt the program)
+#   grab.sh primary           the PRIMARY selection (highlighted text); no keystroke
+#   grab.sh copy <address>    fallback: send Ctrl+C to the window with this address,
+#                             and use the clipboard only if it was replaced
 #
-#   OMAPEGUI-GRAB kind=text src=clipboard|primary
+#   OMAPEGUI-GRAB kind=text src=primary|clipboard
 #   OMAPEGUI-GRAB kind=image src=clipboard mime=<type> name=<hash>.<ext>
-#   OMAPEGUI-GRAB kind=none
+#   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed
 #
+# The plugin decides whether Ctrl+C may be sent at all (an allowlist of window
+# classes); this script only refuses to send it unless that same window still has
+# focus at the moment of sending, and then sends both halves of the key to that
+# window by address. Every transfer is capped at its limit plus one byte, so an
+# oversized selection never lands in full in a temp file; every temp file and
+# background process is cleaned up on exit, including on a deadline kill.
 # An image is written to the plugin's images folder under its final name (the
 # plugin removes it again if the user cancels). Nothing is ever put on the
 # clipboard here.
 set -u
 umask 077
 mode=${1:-}
-case $mode in copy | primary) ;; *) exit 2 ;; esac
+addr=${2:-}
+case $mode in primary | copy) ;; *) exit 2 ;; esac
+[[ $mode == primary || $addr =~ ^0x[0-9a-fA-F]{1,16}$ ]] || exit 2
 
-limit=8388608   # 8 MiB: the same ceiling as put.sh
+text_limit=1048576    # 1 MiB: the largest text clip the plugin saves
+image_limit=8388608   # 8 MiB
 runtime=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
 tmp=$(mktemp "${runtime%/}/omapegui-grab.XXXXXX") || exit 1
-trap 'rm -f -- "$tmp"' EXIT
+ev=""
+staged=""
+bg=()
+cleanup() {
+  local p
+  for p in ${bg[@]+"${bg[@]}"}; do kill "$p" 2>/dev/null; done
+  rm -f -- "$tmp" "$ev" "$staged"
+}
+trap cleanup EXIT
+trap 'exit 1' TERM INT HUP
 
-none() { echo "OMAPEGUI-GRAB kind=none"; exit 0; }
+none() { echo "OMAPEGUI-GRAB kind=none reason=$1"; exit 0; }
 
-# A fingerprint of what the clipboard holds now: its types and a hash of its first type.
-clip_sig() {
-  local types first
-  types=$(wl-paste -l 2>/dev/null | tr '\n' ' ')
-  first=${types%% *}
-  printf '%s|' "$types"
-  [[ -n $first ]] && { wl-paste -t "$first" 2>/dev/null | head -c 16777216 | sha256sum; }
+size=0
+# read_capped LIMIT ARGS...: wl-paste into $tmp, at most LIMIT+1 bytes, under a deadline.
+# Returns 0 with $size set; 1 if wl-paste failed or timed out.
+read_capped() {
+  local limit=$1 st
+  shift
+  timeout 4 wl-paste "$@" 2>/dev/null | head -c $((limit + 1)) >"$tmp"
+  st=${PIPESTATUS[0]}
+  size=$(wc -c <"$tmp") || return 1
+  # Over the limit counts as an answer whatever wl-paste said about the closed pipe.
+  (( size > limit )) && return 0
+  (( st == 0 || st == 141 )) || return 1
+  return 0
 }
 
 # Text from the given selection (clipboard or primary), if it has text.
 emit_text() {
   local src=$1 flag=()
   [[ $src == primary ]] && flag=(-p)
-  wl-paste ${flag[@]+"${flag[@]}"} --no-newline --type text >"$tmp" 2>/dev/null || return 1
-  local size
-  size=$(wc -c <"$tmp") || return 1
-  (( size > 0 && size <= limit )) || return 1
+  read_capped $text_limit ${flag[@]+"${flag[@]}"} --no-newline --type text || return 1
+  (( size > text_limit )) && none toolarge
+  (( size > 0 )) || return 1
   grep -q '[^[:space:]]' "$tmp" || return 1
-  echo "OMAPEGUI-GRAB kind=text src=$src"
+  if [[ $src == primary ]]; then echo "OMAPEGUI-GRAB kind=text src=primary"; else echo "OMAPEGUI-GRAB kind=text src=clipboard"; fi
   cat "$tmp"
   exit 0
 }
@@ -52,7 +74,7 @@ emit_text() {
 # An image from the clipboard, when it has one and no text.
 emit_image() {
   local types mime ext
-  types=$(wl-paste -l 2>/dev/null) || return 1
+  types=$(timeout 3 wl-paste -l 2>/dev/null) || return 1
   grep -qi '^text/plain\|^UTF8_STRING$\|^STRING$' <<<"$types" && return 1
   for mime in image/png image/jpeg image/webp image/gif; do
     grep -qx "$mime" <<<"$types" && break
@@ -60,37 +82,62 @@ emit_image() {
   done
   [[ -n $mime ]] || return 1
   case $mime in image/png) ext=png ;; image/jpeg) ext=jpg ;; image/webp) ext=webp ;; image/gif) ext=gif ;; esac
-  wl-paste -t "$mime" >"$tmp" 2>/dev/null || return 1
-  local size hash dir="$HOME/.local/state/omarchy/omapegui/images" base="$HOME/.local/state/omarchy"
-  size=$(wc -c <"$tmp") || return 1
-  (( size > 0 && size <= limit )) || return 1
+  read_capped $image_limit -t "$mime" || return 1
+  (( size > image_limit )) && none toolarge
+  local hash dir="$HOME/.local/state/omarchy/omapegui/images" base="$HOME/.local/state/omarchy"
+  (( size > 0 )) || return 1
   [[ -d $base && ! -L $base && -d $dir && ! -L $dir && -O $dir && ! -L "$base/omapegui" ]] || return 1
   hash=$(sha256sum <"$tmp") || return 1
   hash=${hash%% *}
-  local dest="$dir/$hash.$ext" staged
+  local dest="$dir/$hash.$ext"
   if [[ -e $dest || -L $dest ]]; then [[ -f $dest && ! -L $dest ]] || return 1; fi
-  staged=$(mktemp "$dir/.grab.XXXXXX") || return 1
-  cp -- "$tmp" "$staged" && mv -fT -- "$staged" "$dest" || { rm -f -- "$staged"; return 1; }
+  staged=$(mktemp "$dir/.grab.XXXXXX") || { staged=""; return 1; }
+  cp -- "$tmp" "$staged" && mv -fT -- "$staged" "$dest" || return 1
+  staged=""
   echo "OMAPEGUI-GRAB kind=image src=clipboard mime=$mime name=$hash.$ext"
   exit 0
 }
 
-if [[ $mode == copy ]]; then
-  before=$(clip_sig)
-  # Explicit mods, no window target: the keys reach the focused surface even while
-  # a modifier of the trigger is still held (see Omarchy's own universal copy).
-  hyprctl dispatch 'hl.dsp.send_key_state({ mods = "CTRL", key = "C", state = "down" })' >/dev/null 2>&1
-  sleep 0.05
-  hyprctl dispatch 'hl.dsp.send_key_state({ mods = "CTRL", key = "C", state = "up" })' >/dev/null 2>&1
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    sleep 0.05
-    if [[ $(clip_sig) != "$before" ]]; then
-      emit_image
-      emit_text clipboard
-      break
-    fi
-  done
+if [[ $mode == primary ]]; then
+  emit_text primary
+  none empty
 fi
 
-emit_text primary
-none
+# ---- copy mode: Ctrl+C to the inspected window only
+focus_is_target() {
+  local cur
+  cur=$(hyprctl -j activewindow 2>/dev/null | sed -n 's/.*"address": *"\(0x[0-9a-fA-F]*\)".*/\1/p' | head -n 1)
+  [[ -n $cur ]] || return 1
+  [[ $(printf %s "$cur" | tr 'A-F' 'a-f') == "$(printf %s "$addr" | tr 'A-F' 'a-f')" ]]
+}
+
+focus_is_target || none changed
+
+# Count clipboard replacements by watching for new selection events, so a copy of
+# identical content still counts and a stale clipboard can never pass as new.
+ev=$(mktemp "${runtime%/}/omapegui-grab-ev.XXXXXX") || exit 1
+( exec wl-paste --watch sh -c 'echo x >>"$1"' sh "$ev" ) >/dev/null 2>&1 &
+bg+=($!)
+if [[ -n $(timeout 2 wl-paste -l 2>/dev/null | head -c 1) ]]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do [[ -s $ev ]] && break; sleep 0.05; done
+else
+  sleep 0.15
+fi
+base=$(wc -l <"$ev")
+
+# Immediately before sending: the same window must still have focus.
+focus_is_target || none changed
+hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"down\", window = \"address:$addr\" })" >/dev/null 2>&1
+sleep 0.05
+hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"up\", window = \"address:$addr\" })" >/dev/null 2>&1
+
+changed=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+  sleep 0.05
+  if (( $(wc -l <"$ev") > base )); then changed=1; break; fi
+done
+(( changed )) || none unchanged
+sleep 0.05
+emit_image
+emit_text clipboard
+none empty

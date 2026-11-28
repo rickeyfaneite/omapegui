@@ -133,14 +133,20 @@ rm "$S/images/$H.png"
 mkdir "$S/images/$H.png"; chk "destination is a directory -> refused" 1 "$P/img-save.sh" "$STOCK/$H.png" "$H.png"; rmdir "$S/images/$H.png"
 printf 'OLD' > "$S/images/$H.png"; chk "destination is an existing regular file -> replaced" 0 "$P/img-save.sh" "$STOCK/$H.png" "$H.png"
 [[ $(cat "$S/images/$H.png") == PNGDATA ]] && ok "replaced with the new copy" || bad "not replaced"
-echo "---- grab.sh (stub wl-paste and hyprctl)"
+echo "---- grab.sh (stub wl-paste, hyprctl, timeout)"
 "$P/setup.sh" >/dev/null
 W="$T/wl"; mkdir -p "$W"
+# GNU timeout is not on every machine; the stub only runs the command.
+command -v timeout >/dev/null 2>&1 || { printf '#!/bin/bash\nshift\nexec "$@"\n' > "$T/bin/timeout"; chmod +x "$T/bin/timeout"; }
 cat > "$T/bin/wl-paste" <<'S'
 #!/bin/bash
-# State in $W: types (one per line), clip.<type-with-slashes-as-_>, primary.
-W="$STUBDIR/wl"; primary=0; type=
-while [[ $# -gt 0 ]]; do case $1 in -p) primary=1 ;; -l) list=1 ;; -t | --type) type=$2; shift ;; esac; shift; done
+# State in $W: types, clip.text, clip.image_png, primary, events (one line per selection event).
+W="$STUBDIR/wl"; primary=0; type=; watch=
+while [[ $# -gt 0 ]]; do case $1 in -p) primary=1 ;; -l) list=1 ;; -t | --type) type=$2; shift ;; --watch) shift; watch=1; break ;; esac; shift; done
+if [[ $watch == 1 ]]; then
+  last=0
+  while true; do n=$(wc -l < "$W/events" 2>/dev/null || echo 0); n=${n// /}; if (( n > last )); then last=$n; "$@"; fi; sleep 0.03; done
+fi
 if [[ ${list:-0} == 1 ]]; then [[ $primary == 1 ]] && { [[ -s $W/primary ]] && echo text/plain; exit 0; }; [[ -s $W/types ]] && cat "$W/types" || exit 1; exit 0; fi
 if [[ $primary == 1 ]]; then [[ -s $W/primary ]] && cat "$W/primary" || exit 1; exit 0; fi
 case $type in text | text/plain) cat "$W/clip.text" 2>/dev/null || exit 1 ;; *) cat "$W/clip.${type//\//_}" 2>/dev/null || exit 1 ;; esac
@@ -149,35 +155,80 @@ cat > "$T/bin/hyprctl" <<'S'
 #!/bin/bash
 echo "hyprctl args: $*" >> "$STUBLOG"
 W="$STUBDIR/wl"
-# The "up" half of Ctrl+C is when the stub application puts its selection on the clipboard.
-if [[ $* == *'state = "up"'* && -f $W/after ]]; then cp "$W/after.types" "$W/types"; [[ -f $W/after ]] && cp "$W/after" "$W/clip.text"; fi
+case $* in
+  *activewindow*)
+    n=$(cat "$W/active.n" 2>/dev/null || echo 0); echo $((n+1)) > "$W/active.n"
+    # the focused window: the first answer is the inspected one, later ones can differ
+    if [[ -f $W/active.switch && $n -ge $(cat "$W/active.switch") ]]; then addr=0xBBBB; else addr=0xAAAA; fi
+    printf '{\n    "address": "%s",\n    "class": "x"\n}\n' "$addr" ;;
+  *'state = "up"'*)
+    # the target window receives Ctrl+C: its selection event, with new content if the test set some
+    if [[ $* == *"address:0xAAAA"* ]]; then
+      [[ -f $W/after ]] && cp "$W/after" "$W/clip.text"
+      [[ -f $W/after.types ]] && cp "$W/after.types" "$W/types"
+      [[ -f $W/after.image ]] && cp "$W/after.image" "$W/clip.image_png"
+      [[ ! -f $W/no-event ]] && echo x >> "$W/events"
+    fi ;;
+esac
+exit 0
 S
 chmod +x "$T/bin/wl-paste" "$T/bin/hyprctl"
 reset_wl() { rm -f "$W"/*; : > $STUBLOG; }
+leftover() { ls "$XDG_RUNTIME_DIR" | grep -c omapegui-grab; }
+
 reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old clip' > "$W/clip.text"; printf 'highlighted' > "$W/primary"
 out=$("$P/grab.sh" primary); [[ $out == $'OMAPEGUI-GRAB kind=text src=primary\nhighlighted' ]] && ok "primary: header then the highlighted text" || { bad "primary"; echo "$out"; }
-grep -q "hyprctl" $STUBLOG && bad "primary must not send Ctrl+C" || ok "primary: no Ctrl+C sent"
-reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old clip' > "$W/clip.text"; printf 'new selection' > "$W/after"; printf 'text/plain\n' > "$W/after.types"
-out=$("$P/grab.sh" copy); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nnew selection' ]] && ok "copy: Ctrl+C changed the clipboard, so the clipboard is used" || { bad "copy changed"; echo "$out"; }
-grep -q 'mods = "CTRL", key = "C", state = "down"' $STUBLOG && grep -q 'state = "up"' $STUBLOG && ok "copy: Ctrl+C sent as down then up" || bad "ctrl-c keys"
-reset_wl; printf 'text/plain\n' > "$W/types"; printf 'same' > "$W/clip.text"; printf 'from primary' > "$W/primary"
-out=$("$P/grab.sh" copy); [[ $out == $'OMAPEGUI-GRAB kind=text src=primary\nfrom primary' ]] && ok "copy: clipboard unchanged, so PRIMARY is used" || { bad "copy fallback"; echo "$out"; }
-reset_wl; printf 'text/plain\n' > "$W/types"; printf 'same' > "$W/clip.text"
-out=$("$P/grab.sh" copy); [[ $out == "OMAPEGUI-GRAB kind=none" ]] && ok "copy: nothing changed and no PRIMARY -> none" || { bad "copy none"; echo "$out"; }
-reset_wl; printf '   \n' > "$W/primary"; out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none" ]] && ok "whitespace-only selection -> none" || { bad "blank"; echo "$out"; }
-reset_wl; printf 'image/png\n' > "$W/types"; printf 'PNGBYTES' > "$W/clip.image_png"
-printf 'image/png\n' > "$W/after.types"; printf 'x' > "$W/after"; rm -f "$W/types"   # clipboard empty before, an image after
-printf 'PNGBYTES' > "$W/after.img"
-cat > "$T/bin/hyprctl" <<'S'
+grep -q "hyprctl" $STUBLOG && bad "primary must not send Ctrl+C" || ok "primary: no key sent, window not even asked"
+[[ $(leftover) == 0 ]] && ok "primary: no temp file left" || bad "temp left"
+
+reset_wl; printf '  \n' > "$W/primary"; out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "blank or empty PRIMARY -> none (empty)" || { bad "blank"; echo "$out"; }
+
+# byte cap: a 2 MiB selection is rejected, and no big temp file is left
+reset_wl; head -c 2097152 /dev/zero | tr '\0' 'a' > "$W/primary"
+out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge" ]] && ok "2 MiB selection -> Too large" || { bad "toolarge"; echo "${out:0:80}"; }
+[[ $(leftover) == 0 ]] && ok "no temp file left after an oversized transfer" || bad "temp left after oversize"
+# the transfer itself is cut at the limit plus one byte before it reaches a file
+reset_wl; head -c 2097152 /dev/zero | tr '\0' 'a' > "$W/primary"
+CAP=$(cat > "$T/capcheck.sh" <<'S'
 #!/bin/bash
-echo "hyprctl args: $*" >> "$STUBLOG"
-W="$STUBDIR/wl"
-[[ $* == *'state = "up"'* ]] && { printf 'image/png\n' > "$W/types"; printf 'PNGBYTES' > "$W/clip.image_png"; }
-exit 0
+# a tmp wrapper that records the largest file the helper ever created in the runtime dir
+max=0; while true; do for f in "$XDG_RUNTIME_DIR"/omapegui-grab.*; do [[ -f $f ]] && { z=$(wc -c < "$f"); (( z > max )) && { max=$z; echo $max > "$STUBDIR/maxsize"; }; }; done; sleep 0.005; done
 S
-out=$("$P/grab.sh" copy); name=$(printf PNGBYTES | sha256sum | cut -d' ' -f1).png
-[[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" && $(cat "$S/images/$name") == PNGBYTES ]] && ok "an image on the clipboard is saved under its hash" || { bad "image grab"; echo "$out"; }
+echo ok)
+bash "$T/capcheck.sh" & CAPPID=$!
+"$P/grab.sh" primary >/dev/null; sleep 0.1; kill $CAPPID 2>/dev/null; wait $CAPPID 2>/dev/null
+mx=$(cat "$T/maxsize" 2>/dev/null || echo 0)
+(( mx <= 1048577 )) && ok "the temp file never held more than limit+1 bytes (saw $mx)" || bad "temp file grew to $mx"
+
+# copy mode: Ctrl+C to the inspected window; the clipboard counts only if it was replaced
+reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old clip' > "$W/clip.text"; echo x > "$W/events"; printf 'new selection' > "$W/after"; printf 'text/plain\n' > "$W/after.types"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nnew selection' ]] && ok "copy: the clipboard was replaced, so it is used" || { bad "copy changed"; echo "$out"; }
+grep -q 'mods = "CTRL", key = "C", state = "down", window = "address:0xAAAA"' $STUBLOG && grep -q 'state = "up", window = "address:0xAAAA"' $STUBLOG && ok "copy: both halves of Ctrl+C go to the inspected window by address" || { bad "ctrl-c keys"; cat $STUBLOG; }
+
+reset_wl; printf 'text/plain\n' > "$W/types"; printf 'same' > "$W/clip.text"; echo x > "$W/events"; touch "$W/no-event"; printf 'from primary' > "$W/primary"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=unchanged" ]] && ok "copy: clipboard not replaced -> Nothing new copied, PRIMARY is not used" || { bad "unchanged"; echo "$out"; }
+
+reset_wl; printf 'text/plain\n' > "$W/types"; printf 'same' > "$W/clip.text"; echo x > "$W/events"; printf 'same' > "$W/after"; printf 'text/plain\n' > "$W/after.types"; printf 'stale primary' > "$W/primary"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nsame' ]] && ok "copy: an identical re-copy still counts as new (the offer was replaced)" || { bad "identical recopy"; echo "$out"; }
+
+# focus changed between inspection and dispatch: abort, no key sent
+reset_wl; printf 'text/plain\n' > "$W/types"; printf 'x' > "$W/clip.text"; echo x > "$W/events"; echo 1 > "$W/active.switch"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "focus moved to another window before the key: aborted" || { bad "focus change"; echo "$out"; }
+grep -q 'send_key_state' $STUBLOG && bad "a key was sent after focus changed" || ok "no key was sent after focus changed"
+# focus already elsewhere at the start
+reset_wl; echo 0 > "$W/active.switch"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && grep -qv send_key_state $STUBLOG && ok "target not focused at all: nothing sent" || bad "unfocused target"
+chk "copy needs a window address" 2 "$P/grab.sh" copy
+chk "copy refuses a bad address" 2 "$P/grab.sh" copy notanaddress
+
+# images: staged under their hash, private, over the cap rejected
+reset_wl; printf 'image/png\n' > "$W/types"; printf 'PNGBYTES' > "$W/clip.image_png"; echo x > "$W/events"; printf 'PNGBYTES2' > "$W/after.image"
+out=$("$P/grab.sh" copy 0xAAAA); name=$(printf PNGBYTES2 | sha256sum | cut -d' ' -f1).png
+[[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" && $(cat "$S/images/$name") == PNGBYTES2 ]] && ok "an image on the clipboard is saved under its hash" || { bad "image grab"; echo "$out"; }
 [[ $(stat -c %a "$S/images/$name" 2>/dev/null || stat -f %Lp "$S/images/$name") == 600 ]] && ok "image file is private (0600)" || bad "image mode"
+reset_wl; printf 'image/png\n' > "$W/types"; head -c 9437184 /dev/zero > "$W/clip.image_png"; echo x > "$W/events"; touch "$W/after.types"; printf 'image/png\n' > "$W/after.types"; cp "$W/clip.image_png" "$W/after.image"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge" ]] && ok "a 9 MiB image -> Too large" || { bad "image toolarge"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "no temp files left after copy mode" || bad "temp left after copy"
 chk "bad mode refused" 2 "$P/grab.sh" nonsense
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"

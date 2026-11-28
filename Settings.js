@@ -29,12 +29,27 @@ function validOpenOn(v) {
   return !/[\u0000-\u001f\u007f]/.test(v)
 }
 
+// The owner's extra window classes for Ctrl+C: plain strings only, each 1 to 80
+// characters without control characters, at most 50. Anything else is ignored.
+function normalizeCtrlCClasses(v) {
+  var out = []
+  if (!Array.isArray(v)) return out
+  for (var i = 0; i < v.length && out.length < 50; i++) {
+    var c = v[i]
+    if (typeof c !== "string") continue
+    if (c.length === 0 || c.length > 80 || /[\u0000-\u001f\u007f]/.test(c) || c.trim() === "") continue
+    out.push(c)
+  }
+  return out
+}
+
 function normalize(entry) {
   var e = isObject(entry) ? entry : {}
   return {
     size: (own(e, "size") && sizeNames.indexOf(e.size) >= 0) ? e.size : defaults.size,
     cardLimit: (own(e, "cardLimit") && typeof e.cardLimit === "number" && cardLimits.indexOf(e.cardLimit) >= 0) ? e.cardLimit : defaults.cardLimit,
-    openOn: (own(e, "openOn") && validOpenOn(e.openOn)) ? e.openOn : defaults.openOn
+    openOn: (own(e, "openOn") && validOpenOn(e.openOn)) ? e.openOn : defaults.openOn,
+    ctrlCClasses: own(e, "ctrlCClasses") ? normalizeCtrlCClasses(e.ctrlCClasses) : []
   }
 }
 
@@ -90,6 +105,7 @@ function knownKeys(entry) {
   var out = dict()
   if (!isObject(entry)) return out
   for (var k in defaults) if (own(entry, k)) out[k] = entry[k]
+  if (own(entry, "ctrlCClasses")) out.ctrlCClasses = entry.ctrlCClasses
   return out
 }
 
@@ -141,6 +157,6 @@ if (typeof module !== "undefined") {
   module.exports = {
     defaults: defaults, sizes: sizes, cardLimits: cardLimits, sizeNames: sizeNames, normalize: normalize, sizeSpec: sizeSpec,
     resolveOpenOn: resolveOpenOn, entryFromShellJson: entryFromShellJson, mergeForWrite: mergeForWrite, sameEntry: sameEntry,
-    knownKeys: knownKeys, canonical: canonical, entryText: entryText
+    knownKeys: knownKeys, normalizeCtrlCClasses: normalizeCtrlCClasses, canonical: canonical, entryText: entryText
   }
 }
