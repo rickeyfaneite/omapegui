@@ -11,9 +11,16 @@ const fs = require("fs")
 const crypto = require("crypto")
 
 let passed = 0
+const pending = []
 function test(name, fn) {
-  try { fn(); passed++; console.log("PASS " + name) }
-  catch (e) { console.log("FAIL " + name + ": " + e.message); process.exitCode = 1 }
+  try {
+    const r = fn()
+    if (r && typeof r.then === "function") {
+      pending.push(r.then(() => { passed++; console.log("PASS " + name) }, e => { console.log("FAIL " + name + ": " + e.message); process.exitCode = 1 }))
+      return
+    }
+    passed++; console.log("PASS " + name)
+  } catch (e) { console.log("FAIL " + name + ": " + e.message); process.exitCode = 1 }
 }
 
 test("a bounded fingerprint collides on long texts with one prefix, identity does not", () => {
@@ -475,13 +482,118 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.strictEqual(G.previewLines({ kind: "image" }, 3, 10), "")
 })
 
-test("the sweep waits for the queue to empty, for running saves and for grabs", () => {
-  assert.strictEqual(G.sweepMayRun([], null, false), true)
-  assert.strictEqual(G.sweepMayRun([{ kind: "save", name: "x" }], null, false), false)
-  assert.strictEqual(G.sweepMayRun([{ kind: "gc", names: [] }], null, false), false)
-  assert.strictEqual(G.sweepMayRun([], { kind: "save", name: "x" }, false), false)
-  assert.strictEqual(G.sweepMayRun([], { kind: "gc", names: [] }, false), true)
-  assert.strictEqual(G.sweepMayRun([], null, true), false)
+const nm = c => c.repeat(64) + ".png"
+
+// A small world to run the real queue against: staged files, the files categories refer
+// to, and the picker. Every job re-reads this when it starts, as the plugin does.
+function world() {
+  const w = { files: new Set(), refs: new Set(), live: "", log: [] }
+  w.q = G.makeQueue((job, done) => {
+    w.log.push("start " + job.kind + (job.names ? ":" + job.names.join(",") : ""))
+    const later = fn => setImmediate(fn)
+    if (job.kind === "grab") {
+      later(() => { w.files.add(job.name); w.live = job.name; w.log.push("staged " + job.name); done() })
+    } else if (job.kind === "save") {
+      later(() => {
+        if (job.fail) { w.log.push("save failed " + job.name); w.q.push({ kind: "gc", names: [job.name] }) }
+        else { w.refs.add(job.name); w.log.push("saved " + job.name) }
+        done()
+      })
+    } else if (job.kind === "gc") {
+      later(() => { // the lookup finished: read ownership now
+        const used = {}; w.refs.forEach(n => used[n] = true)
+        const del = G.deletableImages(job.names, used, G.ownedImageNames(w.live, w.q.pending(), null))
+        later(() => { del.forEach(n => w.files.delete(n)); w.log.push("gc deleted " + del.join(",")); done() })
+      })
+    } else if (job.kind === "sweep") {
+      later(() => {
+        const used = {}; w.refs.forEach(n => used[n] = true)
+        const plan = G.sweepPlan(Array.from(w.files).sort(), used, G.ownedImageNames(w.live, w.q.pending(), null), 100)
+        later(() => { plan.del.forEach(n => w.files.delete(n)); w.log.push("sweep deleted " + plan.del.length); if (plan.more) w.q.pushSweepOnce(); done() })
+      })
+    }
+  })
+  return w
+}
+const settle = () => new Promise(r => setTimeout(r, 60))
+
+test("the queue runs one job at a time, in order, and a sweep is requested at most once while waiting", async () => {
+  const order = [], pend = []
+  const q = G.makeQueue((job, done) => { order.push("start " + job.kind); pend.push(() => { order.push("end " + job.kind); done() }) })
+  q.push({ kind: "gc" }); q.push({ kind: "grab" })
+  assert.strictEqual(q.pushSweepOnce(), true)
+  assert.strictEqual(q.pushSweepOnce(), false)
+  assert.deepStrictEqual(order, ["start gc"])
+  assert.strictEqual(q.hasKind("grab"), true)
+  pend.shift()(); assert.deepStrictEqual(order, ["start gc", "end gc", "start grab"])
+  pend.shift()(); pend.shift()()
+  assert.deepStrictEqual(order, ["start gc", "end gc", "start grab", "end grab", "start sweep", "end sweep"])
+  assert.strictEqual(q.running(), null)
+  // a sweep that is already running does not count as waiting
+  const q2 = G.makeQueue(() => {})
+  q2.push({ kind: "sweep" })
+  assert.strictEqual(q2.pushSweepOnce(), true)
 })
 
-console.log(passed + " passed" + (process.exitCode ? ", some FAILED" : ""))
+test("a grab queued after a GC job but before it runs is never harmed by it", async () => {
+  const w = world(); const A = nm("a")
+  w.files.add(A) // an abandoned copy of the picture
+  w.q.push({ kind: "gc", names: [A] })
+  w.q.push({ kind: "grab", name: A }) // the same picture captured again, queued right behind
+  await settle()
+  assert.deepStrictEqual(w.log.slice(0, 4), ["start gc:" + A, "gc deleted " + A, "start grab", "staged " + A])
+  assert.ok(w.files.has(A), "the new capture survives")
+  // and a GC that starts while that capture's picker is live leaves it alone
+  w.q.push({ kind: "gc", names: [A] }); await settle()
+  assert.ok(w.files.has(A))
+})
+
+test("a sweep requested while a save is queued runs after it and finds the saved image referenced", async () => {
+  const w = world(); const B = nm("b"), C = nm("c")
+  w.files.add(B); w.files.add(C) // B awaits its save, C is an orphan
+  w.q.push({ kind: "save", name: B })
+  w.q.push({ kind: "save", name: nm("d") })
+  w.q.pushSweepOnce()
+  await settle()
+  const i = w.log.indexOf("start sweep")
+  assert.ok(i > w.log.indexOf("saved " + B))
+  assert.ok(w.files.has(B), "the saved image stays")
+  assert.ok(!w.files.has(C), "the orphan goes")
+})
+
+test("a failed old save cleans only its own file, and not one a live picker owns", async () => {
+  const w = world(); const A = nm("a"), B = nm("b")
+  w.files.add(A); w.files.add(B)
+  w.q.push({ kind: "save", name: A, fail: true })
+  await settle()
+  assert.ok(!w.files.has(A), "its own file is cleaned up when nobody owns it")
+  assert.ok(w.files.has(B), "nothing else is touched")
+  // same file name owned by the live picker: kept
+  const w2 = world(); w2.files.add(A); w2.live = A
+  w2.q.push({ kind: "save", name: A, fail: true })
+  await settle()
+  assert.ok(w2.files.has(A))
+  // and one a queued save still owns
+  const w3 = world(); w3.files.add(A)
+  w3.q.push({ kind: "save", name: A, fail: true }); w3.q.push({ kind: "save", name: A })
+  await settle()
+  assert.ok(w3.refs.has(A) && w3.files.has(A))
+})
+
+test("the sweep reaches an orphan that sorts after 400 referenced files, and its deletion batch is capped", async () => {
+  const names = Array.from({ length: 400 }, (_, i) => String(1000 + i).padStart(64, "0") + ".png").sort()
+  const orphan = nm("f")
+  const used = {}; names.forEach(n => used[n] = true)
+  const plan = G.sweepPlan(names.concat([orphan]), used, {}, 100)
+  assert.deepStrictEqual(plan.del, [orphan]); assert.strictEqual(plan.more, false)
+  // 250 orphans: three runs of at most 100, then done
+  const w = world()
+  for (let i = 0; i < 250; i++) w.files.add(String(i).padStart(64, "a") + ".png")
+  names.forEach(n => { w.files.add(n); w.refs.add(n) })
+  w.q.pushSweepOnce()
+  await settle(); await settle()
+  assert.strictEqual(w.files.size, 400)
+  assert.deepStrictEqual(w.log.filter(l => l.startsWith("sweep deleted")), ["sweep deleted 100", "sweep deleted 100", "sweep deleted 50"])
+})
+
+Promise.all(pending).then(() => console.log(passed + " passed" + (process.exitCode ? ", some FAILED" : "")))

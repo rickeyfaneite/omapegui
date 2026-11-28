@@ -277,7 +277,6 @@ Item {
     }
   }
 
-  property bool grabBusy: false
   property bool pickOpen: false
   property string pickPhase: "list"      // "list" | "name" | "msg"
   property var pickItem: null
@@ -288,37 +287,40 @@ Item {
   property var pickScreen: null
   readonly property var pickListItems: Grab.pickerItems(root.store.categories, root.pickFilter, root.catColor)
 
-  // Reads the selection, then opens the picker. The PRIMARY selection (highlighted
-  // text) comes first and needs no keystroke. Ctrl+C is only a fallback, only for a
-  // window on the allowlist, and only to the window inspected when the command started.
+  // Asks for a grab: the selection is read, then the picker opens. The grab is a job on
+  // the image queue, so it never runs while a cleanup or a save is in progress. The
+  // PRIMARY selection (highlighted text) comes first and needs no keystroke. Ctrl+C is
+  // only a fallback, only for a window on the allowlist, and only to the window
+  // inspected when the job starts.
   function startGrab() {
-    if (root.grabBusy || root.pickOpen || root.opened) return "busy"
+    if (root.pickOpen || root.opened || root.jobs.hasKind("grab")) return "busy"
     if (!root.catsWritable) {
       root.openPicker(null, "Saved clips are read-only")
       return "blocked"
     }
-    root.grabBusy = true
+    root.jobs.push({ kind: "grab" })
+    return "started"
+  }
+
+  function runGrab(done) {
+    if (root.pickOpen || root.opened) { done(); return }
+    if (!root.catsWritable) { root.openPicker(null, "Saved clips are read-only"); done(); return }
+    var finish = function(item, message) { root.openPicker(item, message); done() }
     root.runCapture(["hyprctl", "-j", "activewindow"], 2000, function(ok, text) {
       var decision = Grab.decide(ok ? Grab.parseActiveWindow(text) : null, root.settings.ctrlCClasses)
       root.runCapture([root.grabScript, "primary"], 7000, function(ok1, out1) {
         var g = ok1 ? Grab.parseGrab(out1) : null
-        if (g && g.kind !== "none") { root.grabBusy = false; root.openPicker(g, ""); return }
-        if (!g) { root.grabBusy = false; root.openPicker(null, "Could not read the selection"); return }
-        if (g.reason === "toolarge" || !decision.ctrlC) {
-          root.grabBusy = false
-          root.openPicker(null, Grab.noneMessage(g))
-          return
-        }
+        if (g && g.kind !== "none") { finish(g, ""); return }
+        if (!g) { finish(null, "Could not read the selection"); return }
+        if (g.reason === "toolarge" || !decision.ctrlC) { finish(null, Grab.noneMessage(g)); return }
         root.runCapture([root.grabScript, "copy", decision.address], 9000, function(ok2, out2) {
-          root.grabBusy = false
           var c = ok2 ? Grab.parseGrab(out2) : null
-          if (!c) root.openPicker(null, "Could not read the selection")
-          else if (c.kind === "none") root.openPicker(null, Grab.noneMessage(c))
-          else root.openPicker(c, "")
+          if (!c) finish(null, "Could not read the selection")
+          else if (c.kind === "none") finish(null, Grab.noneMessage(c))
+          else finish(c, "")
         })
       })
     })
-    return "started"
   }
 
   // Each picker has its own number. Anything that finishes later (an image save, a
@@ -350,9 +352,9 @@ Item {
     root.pickGen++
     root.pickOpen = false
     root.pickItem = null
-    if (item && item.kind === "image" && !item.chosen) root.enqueueImageOp({ kind: "gc", names: [item.name] })
-    // Staged images nothing refers to, and nothing owns, are removed once no save is queued.
-    root.requestSweep()
+    if (item && item.kind === "image" && !item.chosen) root.jobs.push({ kind: "gc", names: [item.name] })
+    // Staged images nothing refers to, and nothing owns, are removed: one sweep job in line.
+    root.jobs.pushSweepOnce()
   }
 
   function pickMove(delta) {
@@ -409,7 +411,7 @@ Item {
   function pickResult(g, gen, text, ok) {
     var act = Grab.resultActions(ok, g, gen, root.pickGen)
     if (act.copyToClipboard) root.runCmd([root.putScript, "copy"], g.text, null, 5000)
-    if (act.cleanupImage) root.enqueueImageOp({ kind: "gc", names: [g.name] })
+    if (act.cleanupImage) root.jobs.push({ kind: "gc", names: [g.name] })
     if (!act.ui) {
       if (!ok) console.warn("omapegui: a save for a dismissed picker failed (" + text + ")")
       return
@@ -1084,65 +1086,32 @@ Item {
     root.storeText = text
     root.tightenSoon()
     var orphans = Categories.orphanedImages(before, next)
-    if (orphans.length > 0) root.enqueueImageOp({ kind: "gc", names: orphans })
+    if (orphans.length > 0) root.jobs.push({ kind: "gc", names: orphans })
     return true
   }
 
-  property var imageQueue: []
-  property bool imageBusy: false
+  // The one queue for everything that touches staged or saved images. See Grab.makeQueue.
+  readonly property var jobs: Grab.makeQueue(function(job, done) { root.runJob(job, done) })
 
-  function enqueueImageOp(op) {
-    var q = root.imageQueue.slice()
-    q.push(op)
-    root.imageQueue = q
-    root.pumpImageQueue()
+  function runJob(job, done) {
+    if (job.kind === "grab") root.runGrab(done)
+    else if (job.kind === "save") root.runImageSave(job, done)
+    else if (job.kind === "sweep") root.runImageSweep(done)
+    else root.runImageGc(job, done)
   }
 
-  function imageOpDone() {
-    root.imageBusy = false
-    root.runningOp = null
-    root.pumpImageQueue()
-    root.maybeSweep()
-  }
-
-  // The op being run, and whether a sweep of orphaned staged images is waiting for the
-  // queue to empty (it never runs while any save is queued or running).
-  property var runningOp: null
-  property bool sweepWanted: false
-
+  // Image files a live picker or a queued save still owns, read when asked (inside a job,
+  // after its lookups): the picker's image and the sources of every save waiting in line.
   function ownedNow() {
     var live = (root.pickOpen && root.pickItem && root.pickItem.kind === "image") ? root.pickItem.name : ""
-    return Grab.ownedImageNames(live, root.imageQueue, root.runningOp)
+    return Grab.ownedImageNames(live, root.jobs.pending(), null)
   }
 
-  function requestSweep() {
-    root.sweepWanted = true
-    root.maybeSweep()
-  }
-
-  function maybeSweep() {
-    if (!root.sweepWanted || !Grab.sweepMayRun(root.imageQueue, root.runningOp, root.grabBusy) || root.imageBusy) return
-    root.sweepWanted = false
-    root.enqueueImageOp({ kind: "sweep" })
-  }
-
-  function pumpImageQueue() {
-    if (root.imageBusy || root.imageQueue.length === 0) return
-    var q = root.imageQueue.slice()
-    var op = q.shift()
-    root.imageQueue = q
-    root.imageBusy = true
-    root.runningOp = op
-    if (op.kind === "save") root.runImageSave(op)
-    else if (op.kind === "sweep") root.runImageSweep(op)
-    else root.runImageGc(op)
-  }
-
-  function runImageSave(op) {
+  function runImageSave(op, done) {
     root.runCmd([root.imgScript, op.src, op.name], null, function(ok) {
       if (!ok) {
         op.say("Could not save", false)
-        root.imageOpDone()
+        done()
         return
       }
       // The file is in place; only now does the category learn about it.
@@ -1152,19 +1121,17 @@ Item {
         op.say("Saved to " + op.catName, true)
       } else {
         op.say(r.reason === "duplicate" ? "Already in " + op.catName : "Could not save", false)
-        // The copy has no reference: let the checked cleanup decide about the file.
-        root.enqueueImageOp({ kind: "gc", names: [op.name] })
+        // The copy has no reference: a cleanup job in line decides about the file.
+        root.jobs.push({ kind: "gc", names: [op.name] })
       }
       root.rebuildIfOpen()
-      root.imageOpDone()
+      done()
     }, 10000)
   }
 
-  // Removal of image files nothing refers to any more: checked again against the
-  // category file as it is now, after the removal that queued this was saved.
-  // Removal of image files nothing refers to: checked against the category file as it
-  // is now. A verifiably missing file means nothing is referenced; one that cannot be
-  // read, is too large or is malformed says nothing, so nothing is deleted then.
+  // The image names the category file refers to, read now. A verifiably missing file means
+  // nothing is referenced; one that cannot be read, is too large or is malformed says
+  // nothing, so null: nothing is deleted then.
   function withUsedImages(cb) {
     root.fileSize(root.categoriesPath, function(info) {
       if (info.state === "missing") { cb({}); return }
@@ -1175,52 +1142,33 @@ Item {
     })
   }
 
-  // While a grab is in flight it may be staging an image that has the very same file name
-  // (the same picture captured again), and no picker owns it yet: cleanup waits for the grab.
-  property var gcDeferred: []
-  Timer {
-    id: gcRetry
-    interval: 500
-    onTriggered: root.retryDeferredGc()
-  }
-  function retryDeferredGc() {
-    if (root.grabBusy) { gcRetry.restart(); return }
-    var names = root.gcDeferred
-    root.gcDeferred = []
-    if (names.length > 0) root.enqueueImageOp({ kind: "gc", names: names })
-  }
-
-  function runImageGc(op) {
-    if (root.grabBusy) {
-      root.gcDeferred = root.gcDeferred.concat(op.names)
-      gcRetry.restart()
-      root.imageOpDone()
-      return
-    }
+  // Cleanup of named image files. Runs alone in the queue; ownership is read after the
+  // lookup, so what it deletes was unowned and unreferenced at that moment, and nothing
+  // can stage or queue anything else until it is done.
+  function runImageGc(op, done) {
     root.withUsedImages(function(used) {
-      if (used === null) { root.imageOpDone(); return }
-      // The helper takes bare file names and deletes only inside the plugin's folder.
+      if (used === null) { done(); return }
       var del = Grab.deletableImages(op.names, used, root.ownedNow())
-      if (del.length === 0) { root.imageOpDone(); return }
-      root.runCmd([root.imgRmScript].concat(del), null, function(ok) { root.imageOpDone() }, 10000)
+      if (del.length === 0) { done(); return }
+      // The helper takes bare file names and deletes only inside the plugin's folder.
+      root.runCmd([root.imgRmScript].concat(del), null, function(ok) { done() }, 10000)
     })
   }
 
-  // Sweeps the images folder for files nothing refers to, other than the one a live
-  // picker holds. Skipped while a grab is in progress (it may be staging an image).
-  function runImageSweep(op) {
-    // Never while a save is queued (its image is not referenced yet) or a grab is staging one.
-    // The sweep itself is the running op here, so it does not count as a save.
-    if (root.grabBusy) { root.imageOpDone(); return }
-    if (!Grab.sweepMayRun(root.imageQueue, null, false)) { root.sweepWanted = true; root.imageOpDone(); return }
+  // Sweep of the whole images folder for files nothing refers to or owns. The complete
+  // listing is read; only the deletion batch is capped, and another sweep is queued when
+  // more remain.
+  function runImageSweep(done) {
     root.runCapture(["sh", "-c", "ls -1 -- \"$1\" 2>/dev/null", "sh", root.imagesDir], 5000, function(ok, text) {
-      if (!ok) { root.imageOpDone(); return }
+      if (!ok) { done(); return }
       root.withUsedImages(function(used) {
-        if (used === null || !Grab.sweepMayRun(root.imageQueue, null, root.grabBusy)) { root.imageOpDone(); return }
-        var names = String(text).split("\n").slice(0, 400)
-        var del = Grab.deletableImages(names, used, root.ownedNow()).slice(0, 200)
-        if (del.length === 0) { root.imageOpDone(); return }
-        root.runCmd([root.imgRmScript].concat(del), null, function(ok2) { root.imageOpDone() }, 10000)
+        if (used === null) { done(); return }
+        var plan = Grab.sweepPlan(String(text).split("\n"), used, root.ownedNow(), 100)
+        if (plan.del.length === 0) { done(); return }
+        root.runCmd([root.imgRmScript].concat(plan.del), null, function(ok2) {
+          if (plan.more) root.jobs.pushSweepOnce()
+          done()
+        }, 10000)
       })
     })
   }
@@ -1276,7 +1224,7 @@ Item {
         say(probe.reason === "duplicate" ? "Already in " + cat.name : "Could not save", false)
         return
       }
-      root.enqueueImageOp({ kind: "save", src: t.path, name: name, catId: catId, catName: cat.name, clip: clip, t: t, say: say })
+      root.jobs.push({ kind: "save", src: t.path, name: name, catId: catId, catName: cat.name, clip: clip, t: t, say: say })
       return
     }
     clip.type = "text"

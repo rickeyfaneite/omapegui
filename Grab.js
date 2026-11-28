@@ -77,13 +77,52 @@ function ownedImageNames(liveName, queue, running) {
   return owned
 }
 
-// Whether the sweep of orphaned staged images may run now: never while any op is queued
-// behind it, a save is running, or a grab is staging an image.
-function sweepMayRun(queue, running, grabBusy) {
-  if (grabBusy) return false
-  if (Array.isArray(queue) && queue.length > 0) return false
-  if (running && running.kind === "save") return false
-  return true
+// One first-in first-out queue for everything that touches staged or saved images (a
+// grab, a save, the cleanup after a failed save, GC, the sweep). One job runs at a
+// time; `run(job, done)` starts a job and calls `done` once it has finished, and each
+// job reads what it needs (ownership, references, the live picker) when it starts,
+// not when it was queued. Nothing deletes anything outside of a job.
+function makeQueue(run) {
+  var pending = []
+  var current = null
+  var queue = {
+    push: function(job) { pending.push(job); pump() },
+    // A sweep is requested at most once while one is waiting; one that is already
+    // running does not count, so a request made meanwhile runs after it.
+    pushSweepOnce: function() {
+      for (var i = 0; i < pending.length; i++) if (pending[i].kind === "sweep") return false
+      queue.push({ kind: "sweep" })
+      return true
+    },
+    pending: function() { return pending.slice() },
+    running: function() { return current },
+    hasKind: function(kind) {
+      if (current && current.kind === kind) return true
+      for (var i = 0; i < pending.length; i++) if (pending[i].kind === kind) return true
+      return false
+    }
+  }
+  function pump() {
+    if (current || pending.length === 0) return
+    var job = pending.shift()
+    current = job
+    var finished = false
+    run(job, function() {
+      if (finished) return
+      finished = true
+      current = null
+      pump()
+    })
+  }
+  return queue
+}
+
+// The sweep's decision: from the complete folder listing, the well-formed names that no
+// category refers to and nothing owns. Only the batch to delete now is capped; `more`
+// says whether another run is needed.
+function sweepPlan(listing, used, owned, cap) {
+  var all = deletableImages(Array.isArray(listing) ? listing : [], used, owned)
+  return { del: all.slice(0, cap), more: all.length > cap }
 }
 
 // Which of these image files may be deleted: well-formed names that no category refers
@@ -195,6 +234,6 @@ if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
     ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage,
-    previewLines: previewLines, ownedImageNames: ownedImageNames, sweepMayRun: sweepMayRun, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
+    previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

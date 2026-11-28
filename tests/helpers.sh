@@ -145,6 +145,8 @@ W="$STUBDIR/wl"; primary=0; type=; watch=
 while [[ $# -gt 0 ]]; do case $1 in -p) primary=1 ;; -l) list=1 ;; -t | --type) type=$2; shift ;; --watch) shift; watch=1; break ;; esac; shift; done
 if [[ $watch == 1 ]]; then
   echo $$ >> "$W/pids"
+  # a watcher that takes its time to stop once asked to (cleanup must wait for it)
+  [[ -f $W/stubborn ]] && trap 'sleep 1.5; exit 0' TERM
   last=0
   while true; do n=$(wc -l < "$W/events" 2>/dev/null || echo 0); n=${n// /}; if (( n > last )); then last=$n; "$@"; fi; sleep 0.03; done
 fi
@@ -258,6 +260,15 @@ start=$(date +%s); OMAPEGUI_GRAB_DEADLINE=1 "$P/grab.sh" primary >/dev/null 2>&1
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 $gp 2>/dev/null || break; sleep 0.25; done
 kill -0 $gp 2>/dev/null && { bad "the helper did not end by itself"; kill -9 $gp; } || ok "the inner deadline ended the helper by itself ($(( $(date +%s) - start )) s)"
 settle_check "inner deadline"
+# 5. the deadline timer's TERM arrives while cleanup is waiting for a slow-to-stop watcher
+reset_wl; : > "$W/pids"; printf 'text/plain\n' > "$W/types"; printf 'same' > "$W/clip.text"; echo x > "$W/events"; touch "$W/no-event" "$W/stubborn"
+OMAPEGUI_GRAB_DEADLINE=1 "$P/grab.sh" copy 0xAAAA >/dev/null 2>&1 & gp=$!
+sleep 0.5; kill -TERM $gp          # cleanup starts, then waits ~1.5 s for the stubborn watcher
+sleep 0.2; kill -TERM $gp          # a second TERM from outside, during cleanup
+for i in $(seq 1 24); do kill -0 $gp 2>/dev/null || break; sleep 0.25; done   # the timer fires at 1 s, also during cleanup
+kill -0 $gp 2>/dev/null && { bad "the helper is still running"; kill -9 $gp; } || ok "cleanup finished despite TERMs (outside, and the deadline timer's) arriving while it ran"
+settle_check "TERM during cleanup"
+rm -f "$W/stubborn"
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"

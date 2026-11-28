@@ -39,20 +39,27 @@ ev=""
 staged=""
 bg=()
 
+# Parent first, then the children it had: a timer subshell must be dead before its
+# sleep is, or it would go on to its next command (the TERM it sends us).
 killtree() {
-  local p=$1 c
-  for c in $(pgrep -P "$p" 2>/dev/null); do killtree "$c"; done
+  local p=$1 c kids
+  kids=$(pgrep -P "$p" 2>/dev/null)
   kill "$p" 2>/dev/null
+  for c in $kids; do killtree "$c"; done
 }
+# Cleanup is not interruptible: it ignores TERM, INT and HUP (the deadline timer's TERM
+# included), cannot be entered twice, ends the timer and every child, reaps them, and only
+# then removes the temp files.
 cleanup() {
-  trap - EXIT TERM INT HUP
+  trap '' TERM INT HUP
+  trap - EXIT
   local p
   for p in ${bg[@]+"${bg[@]}"}; do killtree "$p"; done
   for p in ${bg[@]+"${bg[@]}"}; do wait "$p" 2>/dev/null; done
   rm -f -- "$tmp" "$aux" "$ev" "$staged"
 }
 trap cleanup EXIT
-trap 'exit 1' TERM INT HUP
+trap 'trap "" TERM INT HUP; exit 1' TERM INT HUP
 
 # The inner deadline: this script terminates itself well before the plugin's own.
 ( sleep "$deadline"; kill -TERM $$ ) >/dev/null 2>&1 &
