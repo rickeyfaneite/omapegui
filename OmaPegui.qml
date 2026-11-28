@@ -1175,7 +1175,28 @@ Item {
     })
   }
 
+  // While a grab is in flight it may be staging an image that has the very same file name
+  // (the same picture captured again), and no picker owns it yet: cleanup waits for the grab.
+  property var gcDeferred: []
+  Timer {
+    id: gcRetry
+    interval: 500
+    onTriggered: root.retryDeferredGc()
+  }
+  function retryDeferredGc() {
+    if (root.grabBusy) { gcRetry.restart(); return }
+    var names = root.gcDeferred
+    root.gcDeferred = []
+    if (names.length > 0) root.enqueueImageOp({ kind: "gc", names: names })
+  }
+
   function runImageGc(op) {
+    if (root.grabBusy) {
+      root.gcDeferred = root.gcDeferred.concat(op.names)
+      gcRetry.restart()
+      root.imageOpDone()
+      return
+    }
     root.withUsedImages(function(used) {
       if (used === null) { root.imageOpDone(); return }
       // The helper takes bare file names and deletes only inside the plugin's folder.
