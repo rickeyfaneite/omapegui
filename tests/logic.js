@@ -393,17 +393,46 @@ test("Ctrl+C: a class the owner adds is allowed, bad extras are ignored", () => 
 })
 
 test("the active window answer is read strictly, and a bad one means no Ctrl+C", () => {
-  const ok = G.parseActiveWindow('{"address":"0x55f5","class":"firefox","title":"t"}')
-  assert.deepStrictEqual(ok, { address: "0x55f5", cls: "firefox" })
+  const ok = G.parseActiveWindow('{"address":"0x55f5","class":"firefox","xwayland":false,"title":"t"}')
+  assert.deepStrictEqual(ok, { address: "0x55f5", cls: "firefox", xwayland: false })
   for (const bad of ["", "{}", "[]", "null", "not json", '{"address":"55f5","class":"firefox"}', '{"address":"0xZZ","class":"x"}', '{"address":5}', undefined])
     assert.strictEqual(G.parseActiveWindow(bad), null, String(bad))
-  assert.deepStrictEqual(G.parseActiveWindow('{"address":"0xab"}'), { address: "0xab", cls: "" })
+  assert.deepStrictEqual(G.parseActiveWindow('{"address":"0xab","xwayland":false}'), { address: "0xab", cls: "", xwayland: false })
+  const win = (cls, x) => G.parseActiveWindow(JSON.stringify({ address: "0xab", "class": cls, xwayland: x }))
   assert.strictEqual(G.decide(null, ["x"]).ctrlC, false)
   assert.strictEqual(G.decide(G.parseActiveWindow("garbage"), ["x"]).ctrlC, false)
-  assert.strictEqual(G.decide(G.parseActiveWindow('{"address":"0xab"}'), ["x"]).ctrlC, false)
-  assert.strictEqual(G.decide(G.parseActiveWindow('{"address":"0xab","class":"foot"}'), []).ctrlC, false)
-  assert.deepStrictEqual(G.decide(G.parseActiveWindow('{"address":"0xab","class":"chromium"}'), []), { ctrlC: true, address: "0xab" })
-  assert.deepStrictEqual(G.decide(G.parseActiveWindow('{"address":"0xab","class":"workterm"}'), ["workterm"]), { ctrlC: true, address: "0xab" })
+  assert.strictEqual(G.decide(G.parseActiveWindow('{"address":"0xab","xwayland":false}'), ["x"]).ctrlC, false)
+  assert.strictEqual(G.decide(win("foot", false), []).ctrlC, false)
+  assert.deepStrictEqual(G.decide(win("chromium", false), []), { ctrlC: true, address: "0xab" })
+  assert.deepStrictEqual(G.decide(win("workterm", false), ["workterm"]), { ctrlC: true, address: "0xab" })
+})
+
+test("XWayland windows never get the synthetic Ctrl+C: a missing or non-boolean flag counts as XWayland", () => {
+  const win = (x) => G.parseActiveWindow('{"address":"0xab","class":"chromium"' + (x === undefined ? "" : ',"xwayland":' + x) + "}")
+  for (const x of ["true", '"false"', "0", "1", "null", '"no"', "[]", "{}", undefined]) {
+    assert.strictEqual(win(x).xwayland, true, String(x))
+    assert.strictEqual(G.decide(win(x), ["chromium"]).ctrlC, false, String(x))
+  }
+  assert.strictEqual(win("false").xwayland, false)
+  assert.strictEqual(G.decide(win("false"), []).ctrlC, true)
+  // an allowlisted class added by the owner does not override it
+  assert.strictEqual(G.decide(G.parseActiveWindow('{"address":"0xab","class":"workterm","xwayland":true}'), ["workterm"]).ctrlC, false)
+})
+
+test("image files owned by a live picker or any queued or running save are never deleted", () => {
+  const A = "a".repeat(64) + ".png", B = "b".repeat(64) + ".png", C = "c".repeat(64) + ".png"
+  const owned = G.ownedImageNames(A, [{ kind: "gc", names: [C] }, { kind: "save", name: B }, { kind: "sweep" }], { kind: "save", name: C })
+  assert.deepStrictEqual(Object.keys(owned).sort(), [A, B, C].sort())
+  assert.deepStrictEqual(G.ownedImageNames("", [], null), {})
+  assert.deepStrictEqual(G.ownedImageNames(null, null, { kind: "gc", names: [A] }), {})
+  // two captures of the same image share a name: a failed old save leaves the live picker's file alone
+  assert.deepStrictEqual(G.deletableImages([A], {}, G.ownedImageNames(A, [], null)), [])
+  assert.deepStrictEqual(G.deletableImages([A], {}, G.ownedImageNames("", [{ kind: "save", name: A }], null)), [])
+  assert.deepStrictEqual(G.deletableImages([A], {}, G.ownedImageNames("", [], null)), [A])
+  // referenced, owned, malformed names are kept; the rest may go
+  assert.deepStrictEqual(G.deletableImages([A, B, C, "../x.png", "note.txt"], { [A]: true }, { [B]: true }), [C])
+  assert.deepStrictEqual(G.deletableImages([], {}, {}), [])
+  assert.deepStrictEqual(G.deletableImages([A], null, null), [A])
 })
 
 test("settings: ctrlCClasses keeps plain short strings, at most 50, and ignores the rest", () => {
@@ -444,6 +473,15 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.strictEqual(G.previewLines({ kind: "text", text: "one\n\n two\nthree\nfour" }, 3, 40), "one\n two\nthree")
   assert.strictEqual(G.previewLines({ kind: "text", text: "x".repeat(100) }, 3, 10), "x".repeat(9) + "…")
   assert.strictEqual(G.previewLines({ kind: "image" }, 3, 10), "")
+})
+
+test("the sweep waits for the queue to empty, for running saves and for grabs", () => {
+  assert.strictEqual(G.sweepMayRun([], null, false), true)
+  assert.strictEqual(G.sweepMayRun([{ kind: "save", name: "x" }], null, false), false)
+  assert.strictEqual(G.sweepMayRun([{ kind: "gc", names: [] }], null, false), false)
+  assert.strictEqual(G.sweepMayRun([], { kind: "save", name: "x" }, false), false)
+  assert.strictEqual(G.sweepMayRun([], { kind: "gc", names: [] }, false), true)
+  assert.strictEqual(G.sweepMayRun([], null, true), false)
 })
 
 console.log(passed + " passed" + (process.exitCode ? ", some FAILED" : ""))

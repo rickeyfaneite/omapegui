@@ -144,9 +144,12 @@ cat > "$T/bin/wl-paste" <<'S'
 W="$STUBDIR/wl"; primary=0; type=; watch=
 while [[ $# -gt 0 ]]; do case $1 in -p) primary=1 ;; -l) list=1 ;; -t | --type) type=$2; shift ;; --watch) shift; watch=1; break ;; esac; shift; done
 if [[ $watch == 1 ]]; then
+  echo $$ >> "$W/pids"
   last=0
   while true; do n=$(wc -l < "$W/events" 2>/dev/null || echo 0); n=${n// /}; if (( n > last )); then last=$n; "$@"; fi; sleep 0.03; done
 fi
+# a slow transfer: record this process and block (reads only, not the type list)
+if [[ ${list:-0} != 1 && -f $W/slow ]]; then echo $$ >> "$W/pids"; exec sleep 30; fi
 if [[ ${list:-0} == 1 ]]; then [[ $primary == 1 ]] && { [[ -s $W/primary ]] && echo text/plain; exit 0; }; [[ -s $W/types ]] && cat "$W/types" || exit 1; exit 0; fi
 if [[ $primary == 1 ]]; then [[ -s $W/primary ]] && cat "$W/primary" || exit 1; exit 0; fi
 case $type in text | text/plain) cat "$W/clip.text" 2>/dev/null || exit 1 ;; *) cat "$W/clip.${type//\//_}" 2>/dev/null || exit 1 ;; esac
@@ -155,12 +158,14 @@ cat > "$T/bin/hyprctl" <<'S'
 #!/bin/bash
 echo "hyprctl args: $*" >> "$STUBLOG"
 W="$STUBDIR/wl"
+# a blocked compositor call: record this process and block
+if [[ -f $W/block ]]; then echo $$ >> "$W/pids"; exec sleep 30; fi
 case $* in
   *activewindow*)
     n=$(cat "$W/active.n" 2>/dev/null || echo 0); echo $((n+1)) > "$W/active.n"
     # the focused window: the first answer is the inspected one, later ones can differ
     if [[ -f $W/active.switch && $n -ge $(cat "$W/active.switch") ]]; then addr=0xBBBB; else addr=0xAAAA; fi
-    printf '{\n    "address": "%s",\n    "class": "x"\n}\n' "$addr" ;;
+    printf '{\n    "address": "%s",\n    "class": "x",\n    "xwayland": false\n}\n' "$addr" ;;
   *'state = "up"'*)
     # the target window receives Ctrl+C: its selection event, with new content if the test set some
     if [[ $* == *"address:0xAAAA"* ]]; then
@@ -230,5 +235,29 @@ reset_wl; printf 'image/png\n' > "$W/types"; head -c 9437184 /dev/zero > "$W/cli
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge" ]] && ok "a 9 MiB image -> Too large" || { bad "image toolarge"; echo "$out"; }
 [[ $(leftover) == 0 ]] && ok "no temp files left after copy mode" || bad "temp left after copy"
 chk "bad mode refused" 2 "$P/grab.sh" nonsense
+
+echo "---- grab.sh: deadlines and termination leave nothing behind"
+alive() { local p; for p in $(cat "$W/pids" 2>/dev/null); do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
+settle_check() { sleep 0.6; if alive; then bad "$1: a child survived"; else ok "$1: no watcher or child survives"; fi; [[ $(ls "$XDG_RUNTIME_DIR" | grep -c omapegui-grab) == 0 ]] && ok "$1: no temp file remains" || bad "$1: temp file left"; }
+# 1. TERM in the middle of a slow primary transfer
+reset_wl; : > "$W/pids"; touch "$W/slow"; printf 'x' > "$W/primary"
+"$P/grab.sh" primary >/dev/null 2>&1 & gp=$!; sleep 0.8; kill -TERM $gp; wait $gp 2>/dev/null
+settle_check "TERM during a slow transfer"
+# 2. TERM while hyprctl is blocked (copy mode)
+reset_wl; : > "$W/pids"; touch "$W/block"
+"$P/grab.sh" copy 0xAAAA >/dev/null 2>&1 & gp=$!; sleep 0.8; kill -TERM $gp; wait $gp 2>/dev/null
+settle_check "TERM while hyprctl is blocked"
+# 3. TERM during a slow image transfer with the watcher running
+reset_wl; : > "$W/pids"; printf 'image/png\n' > "$W/types"; printf 'PNG' > "$W/clip.image_png"; echo x > "$W/events"; touch "$W/slow"; printf 'image/png\n' > "$W/after.types"; printf 'PNG2' > "$W/after.image"
+"$P/grab.sh" copy 0xAAAA >/dev/null 2>&1 & gp=$!; sleep 1.6; kill -TERM $gp; wait $gp 2>/dev/null
+grep -qc . "$W/pids" && ok "the watcher was running when the signal came ($(wc -l < "$W/pids" | tr -d ' ') recorded)" || bad "watcher never started"
+settle_check "TERM with the watcher running"
+# 4. no signal at all: the inner deadline ends the helper by itself
+reset_wl; : > "$W/pids"; touch "$W/slow"; printf 'x' > "$W/primary"
+start=$(date +%s); OMAPEGUI_GRAB_DEADLINE=1 "$P/grab.sh" primary >/dev/null 2>&1 & gp=$!
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 $gp 2>/dev/null || break; sleep 0.25; done
+kill -0 $gp 2>/dev/null && { bad "the helper did not end by itself"; kill -9 $gp; } || ok "the inner deadline ended the helper by itself ($(( $(date +%s) - start )) s)"
+settle_check "inner deadline"
+rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"

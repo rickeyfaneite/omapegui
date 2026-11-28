@@ -300,7 +300,7 @@ Item {
     root.grabBusy = true
     root.runCapture(["hyprctl", "-j", "activewindow"], 2000, function(ok, text) {
       var decision = Grab.decide(ok ? Grab.parseActiveWindow(text) : null, root.settings.ctrlCClasses)
-      root.runCapture([root.grabScript, "primary"], 6000, function(ok1, out1) {
+      root.runCapture([root.grabScript, "primary"], 7000, function(ok1, out1) {
         var g = ok1 ? Grab.parseGrab(out1) : null
         if (g && g.kind !== "none") { root.grabBusy = false; root.openPicker(g, ""); return }
         if (!g) { root.grabBusy = false; root.openPicker(null, "Could not read the selection"); return }
@@ -309,7 +309,7 @@ Item {
           root.openPicker(null, Grab.noneMessage(g))
           return
         }
-        root.runCapture([root.grabScript, "copy", decision.address], 8000, function(ok2, out2) {
+        root.runCapture([root.grabScript, "copy", decision.address], 9000, function(ok2, out2) {
           root.grabBusy = false
           var c = ok2 ? Grab.parseGrab(out2) : null
           if (!c) root.openPicker(null, "Could not read the selection")
@@ -351,8 +351,8 @@ Item {
     root.pickOpen = false
     root.pickItem = null
     if (item && item.kind === "image" && !item.chosen) root.enqueueImageOp({ kind: "gc", names: [item.name] })
-    // Staged images nothing refers to (and no live picker holds) are removed.
-    root.enqueueImageOp({ kind: "sweep" })
+    // Staged images nothing refers to, and nothing owns, are removed once no save is queued.
+    root.requestSweep()
   }
 
   function pickMove(delta) {
@@ -410,7 +410,10 @@ Item {
     var act = Grab.resultActions(ok, g, gen, root.pickGen)
     if (act.copyToClipboard) root.runCmd([root.putScript, "copy"], g.text, null, 5000)
     if (act.cleanupImage) root.enqueueImageOp({ kind: "gc", names: [g.name] })
-    if (!act.ui) return
+    if (!act.ui) {
+      if (!ok) console.warn("omapegui: a save for a dismissed picker failed (" + text + ")")
+      return
+    }
     root.pickMessage = text
     root.pickPhase = "msg"
     pickTimer.interval = ok ? 900 : 1600
@@ -855,14 +858,39 @@ Item {
       stdinEnabled: hasPayload
 
       // Runs once per process, whether it exited, never started, or overran.
-      function settle(ok) {
+      property bool expired: false
+
+      function deliver(ok) {
         if (settled) return
         settled = true
         if (deadlineTimer) deadlineTimer.destroy()
         if (root.pendingPut === proc) root.pendingPut = null
         var f = finished
         if (f) f(ok)
+      }
+      function settle(ok) {
+        deliver(ok)
         destroy()
+      }
+      // See the capture component: report the failure, SIGTERM, wait for the exit.
+      function expire() {
+        if (expired) return
+        expired = true
+        deliver(false)
+        if (!running) { destroy(); return }
+        running = false
+        graceTimer.start()
+      }
+      property Timer graceTimer: Timer {
+        interval: 1500
+        onTriggered: {
+          if (typeof proc.signal === "function" && proc.running) proc.signal(9)
+          proc.finalTimer.start()
+        }
+      }
+      property Timer finalTimer: Timer {
+        interval: 1000
+        onTriggered: proc.destroy()
       }
 
       onStarted: {
@@ -871,10 +899,13 @@ Item {
           stdinEnabled = false   // closes stdin: the helper reads until EOF
         }
       }
-      onExited: function(code, status) { settle(code === 0 && status === 0) }
+      onExited: function(code, status) {
+        if (proc.expired) { proc.destroy(); return }
+        settle(code === 0 && status === 0)
+      }
       // A process that fails to start emits no exit, only this.
       onRunningChanged: {
-        if (!running && !settled) Qt.callLater(function() { if (!proc.settled) proc.settle(false) })
+        if (!running && !settled && !expired) Qt.callLater(function() { if (!proc.settled) proc.settle(false) })
       }
 
     }
@@ -887,10 +918,7 @@ Item {
       running: true
       repeat: false
       onTriggered: {
-        if (proc) {
-          proc.running = false
-          proc.settle(false)
-        }
+        if (proc) proc.expire()
       }
     }
   }
@@ -1072,7 +1100,30 @@ Item {
 
   function imageOpDone() {
     root.imageBusy = false
+    root.runningOp = null
     root.pumpImageQueue()
+    root.maybeSweep()
+  }
+
+  // The op being run, and whether a sweep of orphaned staged images is waiting for the
+  // queue to empty (it never runs while any save is queued or running).
+  property var runningOp: null
+  property bool sweepWanted: false
+
+  function ownedNow() {
+    var live = (root.pickOpen && root.pickItem && root.pickItem.kind === "image") ? root.pickItem.name : ""
+    return Grab.ownedImageNames(live, root.imageQueue, root.runningOp)
+  }
+
+  function requestSweep() {
+    root.sweepWanted = true
+    root.maybeSweep()
+  }
+
+  function maybeSweep() {
+    if (!root.sweepWanted || !Grab.sweepMayRun(root.imageQueue, root.runningOp, root.grabBusy) || root.imageBusy) return
+    root.sweepWanted = false
+    root.enqueueImageOp({ kind: "sweep" })
   }
 
   function pumpImageQueue() {
@@ -1081,6 +1132,7 @@ Item {
     var op = q.shift()
     root.imageQueue = q
     root.imageBusy = true
+    root.runningOp = op
     if (op.kind === "save") root.runImageSave(op)
     else if (op.kind === "sweep") root.runImageSweep(op)
     else root.runImageGc(op)
@@ -1127,30 +1179,27 @@ Item {
     root.withUsedImages(function(used) {
       if (used === null) { root.imageOpDone(); return }
       // The helper takes bare file names and deletes only inside the plugin's folder.
-      var gone = [root.imgRmScript]
-      for (var i = 0; i < op.names.length; i++) if (!used[op.names[i]]) gone.push(op.names[i])
-      if (gone.length === 1) { root.imageOpDone(); return }
-      root.runCmd(gone, null, function(ok) { root.imageOpDone() }, 10000)
+      var del = Grab.deletableImages(op.names, used, root.ownedNow())
+      if (del.length === 0) { root.imageOpDone(); return }
+      root.runCmd([root.imgRmScript].concat(del), null, function(ok) { root.imageOpDone() }, 10000)
     })
   }
 
   // Sweeps the images folder for files nothing refers to, other than the one a live
   // picker holds. Skipped while a grab is in progress (it may be staging an image).
   function runImageSweep(op) {
+    // Never while a save is queued (its image is not referenced yet) or a grab is staging one.
+    // The sweep itself is the running op here, so it does not count as a save.
     if (root.grabBusy) { root.imageOpDone(); return }
+    if (!Grab.sweepMayRun(root.imageQueue, null, false)) { root.sweepWanted = true; root.imageOpDone(); return }
     root.runCapture(["sh", "-c", "ls -1 -- \"$1\" 2>/dev/null", "sh", root.imagesDir], 5000, function(ok, text) {
       if (!ok) { root.imageOpDone(); return }
       root.withUsedImages(function(used) {
-        if (used === null || root.grabBusy) { root.imageOpDone(); return }
-        var live = (root.pickOpen && root.pickItem && root.pickItem.kind === "image") ? root.pickItem.name : ""
-        var gone = [root.imgRmScript]
-        var names = String(text).split("\n")
-        for (var i = 0; i < names.length && gone.length < 200; i++) {
-          var n = names[i]
-          if (Grab.imageNamePattern.test(n) && !used[n] && n !== live) gone.push(n)
-        }
-        if (gone.length === 1) { root.imageOpDone(); return }
-        root.runCmd(gone, null, function(ok2) { root.imageOpDone() }, 10000)
+        if (used === null || !Grab.sweepMayRun(root.imageQueue, null, root.grabBusy)) { root.imageOpDone(); return }
+        var names = String(text).split("\n").slice(0, 400)
+        var del = Grab.deletableImages(names, used, root.ownedNow()).slice(0, 200)
+        if (del.length === 0) { root.imageOpDone(); return }
+        root.runCmd([root.imgRmScript].concat(del), null, function(ok2) { root.imageOpDone() }, 10000)
       })
     })
   }
@@ -1576,14 +1625,43 @@ Item {
       property int exitCode: -1
       property string out: ""
 
-      function settle(ok, text) {
+      property bool expired: false
+
+      // Tells the caller the result, once.
+      function deliver(ok, text) {
         if (settled) return
         settled = true
         if (deadlineTimer) deadlineTimer.destroy()
         var f = finished
         finished = null
         if (f) f(ok, text === undefined ? "" : text)
+      }
+      function settle(ok, text) {
+        deliver(ok, text)
         destroy()
+      }
+      // The deadline: tell the caller it failed, ask the process to stop (SIGTERM, so
+      // its own cleanup runs), and keep this object alive until it has really exited;
+      // a hard kill follows after a short grace. Destroying it at once would kill the
+      // helper outright and skip that cleanup.
+      function expire() {
+        if (expired) return
+        expired = true
+        deliver(false, "")
+        if (!running) { destroy(); return }
+        running = false
+        graceTimer.start()
+      }
+      property Timer graceTimer: Timer {
+        interval: 1500
+        onTriggered: {
+          if (typeof cap.signal === "function" && cap.running) cap.signal(9)
+          cap.finalTimer.start()
+        }
+      }
+      property Timer finalTimer: Timer {
+        interval: 1000
+        onTriggered: cap.destroy()
       }
       function maybeSettle() {
         if (gotExit && gotStream) settle(exitCode === 0, out)
@@ -1598,13 +1676,14 @@ Item {
         }
       }
       onExited: function(code, status) {
+        if (cap.expired) { cap.destroy(); return }
         cap.exitCode = status === 0 ? code : -1
         cap.gotExit = true
         cap.maybeSettle()
       }
       // A process that fails to start emits no exit, only this.
       onRunningChanged: {
-        if (!running && !settled && !gotExit) Qt.callLater(function() { if (!cap.settled && !cap.gotExit) cap.settle(false, "") })
+        if (!running && !settled && !gotExit && !expired) Qt.callLater(function() { if (!cap.settled && !cap.gotExit) cap.settle(false, "") })
       }
     }
   }

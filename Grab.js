@@ -37,7 +37,10 @@ function parseActiveWindow(text) {
   var address = typeof d.address === "string" ? d.address : ""
   if (!/^0x[0-9a-fA-F]{1,16}$/.test(address)) return null
   var cls = typeof d["class"] === "string" ? d["class"] : ""
-  return { address: address, cls: cls }
+  // Hyprland sends a targeted shortcut to the current XWayland client for XWayland
+  // windows, so only a window that explicitly says it is not XWayland counts as native.
+  var xwayland = d.xwayland === false ? false : true
+  return { address: address, cls: cls, xwayland: xwayland }
 }
 
 // Whether a synthetic Ctrl+C may be sent to a window of this class. Fails closed:
@@ -58,7 +61,40 @@ function ctrlCAllowed(cls, extra) {
 // when that window is allowed.
 function decide(inspection, extra) {
   if (!inspection || typeof inspection.address !== "string") return { ctrlC: false, address: "" }
+  if (inspection.xwayland !== false) return { ctrlC: false, address: inspection.address }
   return { ctrlC: ctrlCAllowed(inspection.cls, extra), address: inspection.address }
+}
+
+// Image files some save or picker still owns, by file name: the live picker's image,
+// every queued save's, and the running one's. Two captures of the same image share a
+// name, so cleanup must skip every owned name, not only the sweep.
+function ownedImageNames(liveName, queue, running) {
+  var owned = {}
+  if (liveName) owned[liveName] = true
+  var all = Array.isArray(queue) ? queue.slice() : []
+  if (running) all.push(running)
+  for (var i = 0; i < all.length; i++) if (all[i] && all[i].kind === "save" && all[i].name) owned[all[i].name] = true
+  return owned
+}
+
+// Whether the sweep of orphaned staged images may run now: never while any op is queued
+// behind it, a save is running, or a grab is staging an image.
+function sweepMayRun(queue, running, grabBusy) {
+  if (grabBusy) return false
+  if (Array.isArray(queue) && queue.length > 0) return false
+  if (running && running.kind === "save") return false
+  return true
+}
+
+// Which of these image files may be deleted: well-formed names that no category refers
+// to and nothing owns.
+function deletableImages(names, used, owned) {
+  var out = []
+  for (var i = 0; i < names.length; i++) {
+    var n = names[i]
+    if (imageNamePattern.test(n) && !(used && used[n]) && !(owned && owned[n])) out.push(n)
+  }
+  return out
 }
 
 // What a finished save may touch. A callback acts on its own captured item; it
@@ -159,6 +195,6 @@ if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
     ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage,
-    previewLines: previewLines, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
+    previewLines: previewLines, ownedImageNames: ownedImageNames, sweepMayRun: sweepMayRun, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

@@ -10,14 +10,17 @@
 #   OMAPEGUI-GRAB kind=image src=clipboard mime=<type> name=<hash>.<ext>
 #   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed
 #
-# The plugin decides whether Ctrl+C may be sent at all (an allowlist of window
-# classes); this script only refuses to send it unless that same window still has
-# focus at the moment of sending, and then sends both halves of the key to that
-# window by address. Every transfer is capped at its limit plus one byte, so an
-# oversized selection never lands in full in a temp file; every temp file and
-# background process is cleaned up on exit, including on a deadline kill.
-# An image is written to the plugin's images folder under its final name (the
-# plugin removes it again if the user cancels). Nothing is ever put on the
+# The plugin decides whether Ctrl+C may be sent at all (an allowlist of native
+# Wayland window classes); this script only refuses to send it unless that same
+# window still has focus at the moment of sending, and then sends both halves of
+# the key to that window by address. Every transfer is capped at its limit plus one
+# byte, so an oversized selection never lands in full in a temp file.
+#
+# The script ends by itself: an inner deadline (shorter than the plugin's outer one)
+# terminates it, every wait below is interruptible, and on exit, INT or TERM the
+# whole tree of background processes is killed and reaped before the temp files are
+# removed. An image is written to the plugin's images folder under its final name
+# (the plugin removes it again if the user cancels). Nothing is ever put on the
 # clipboard here.
 set -u
 umask 077
@@ -28,18 +31,39 @@ case $mode in primary | copy) ;; *) exit 2 ;; esac
 
 text_limit=1048576    # 1 MiB: the largest text clip the plugin saves
 image_limit=8388608   # 8 MiB
+if [[ $mode == primary ]]; then deadline=${OMAPEGUI_GRAB_DEADLINE:-4}; else deadline=${OMAPEGUI_GRAB_DEADLINE:-6}; fi
 runtime=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
 tmp=$(mktemp "${runtime%/}/omapegui-grab.XXXXXX") || exit 1
+aux=$(mktemp "${runtime%/}/omapegui-grab-aux.XXXXXX") || { rm -f -- "$tmp"; exit 1; }
 ev=""
 staged=""
 bg=()
+
+killtree() {
+  local p=$1 c
+  for c in $(pgrep -P "$p" 2>/dev/null); do killtree "$c"; done
+  kill "$p" 2>/dev/null
+}
 cleanup() {
+  trap - EXIT TERM INT HUP
   local p
-  for p in ${bg[@]+"${bg[@]}"}; do kill "$p" 2>/dev/null; done
-  rm -f -- "$tmp" "$ev" "$staged"
+  for p in ${bg[@]+"${bg[@]}"}; do killtree "$p"; done
+  for p in ${bg[@]+"${bg[@]}"}; do wait "$p" 2>/dev/null; done
+  rm -f -- "$tmp" "$aux" "$ev" "$staged"
 }
 trap cleanup EXIT
 trap 'exit 1' TERM INT HUP
+
+# The inner deadline: this script terminates itself well before the plugin's own.
+( sleep "$deadline"; kill -TERM $$ ) >/dev/null 2>&1 &
+bg+=($!)
+
+# nap SECONDS: a wait that a signal interrupts at once.
+nap() { sleep "$1" & local p=$!; bg+=($p); wait $p 2>/dev/null; }
+# run_bg CMD...: a background command waited for, so a signal is never held back by it.
+run_bg() { "$@" & local p=$!; bg+=($p); wait $p; }
+# capture_to FILE CMD...: its output into FILE, same way.
+capture_to() { local out=$1; shift; "$@" >"$out" 2>/dev/null & local p=$!; bg+=($p); wait $p; }
 
 none() { echo "OMAPEGUI-GRAB kind=none reason=$1"; exit 0; }
 
@@ -49,8 +73,11 @@ size=0
 read_capped() {
   local limit=$1 st
   shift
-  timeout 4 wl-paste "$@" 2>/dev/null | head -c $((limit + 1)) >"$tmp"
-  st=${PIPESTATUS[0]}
+  ( timeout 3 wl-paste "$@" 2>/dev/null | head -c $((limit + 1)) >"$tmp"; exit "${PIPESTATUS[0]}" ) &
+  local p=$!
+  bg+=($p)
+  wait $p
+  st=$?
   size=$(wc -c <"$tmp") || return 1
   # Over the limit counts as an answer whatever wl-paste said about the closed pipe.
   (( size > limit )) && return 0
@@ -74,7 +101,8 @@ emit_text() {
 # An image from the clipboard, when it has one and no text.
 emit_image() {
   local types mime ext
-  types=$(timeout 3 wl-paste -l 2>/dev/null) || return 1
+  capture_to "$aux" timeout 3 wl-paste -l || return 1
+  types=$(<"$aux")
   grep -qi '^text/plain\|^UTF8_STRING$\|^STRING$' <<<"$types" && return 1
   for mime in image/png image/jpeg image/webp image/gif; do
     grep -qx "$mime" <<<"$types" && break
@@ -106,7 +134,8 @@ fi
 # ---- copy mode: Ctrl+C to the inspected window only
 focus_is_target() {
   local cur
-  cur=$(hyprctl -j activewindow 2>/dev/null | sed -n 's/.*"address": *"\(0x[0-9a-fA-F]*\)".*/\1/p' | head -n 1)
+  capture_to "$aux" hyprctl -j activewindow
+  cur=$(sed -n 's/.*"address": *"\(0x[0-9a-fA-F]*\)".*/\1/p' "$aux" | head -n 1)
   [[ -n $cur ]] || return 1
   [[ $(printf %s "$cur" | tr 'A-F' 'a-f') == "$(printf %s "$addr" | tr 'A-F' 'a-f')" ]]
 }
@@ -118,26 +147,27 @@ focus_is_target || none changed
 ev=$(mktemp "${runtime%/}/omapegui-grab-ev.XXXXXX") || exit 1
 ( exec wl-paste --watch sh -c 'echo x >>"$1"' sh "$ev" ) >/dev/null 2>&1 &
 bg+=($!)
-if [[ -n $(timeout 2 wl-paste -l 2>/dev/null | head -c 1) ]]; then
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do [[ -s $ev ]] && break; sleep 0.05; done
+capture_to "$aux" timeout 2 wl-paste -l
+if [[ -s $aux ]]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do [[ -s $ev ]] && break; nap 0.05; done
 else
-  sleep 0.15
+  nap 0.15
 fi
 base=$(wc -l <"$ev")
 
 # Immediately before sending: the same window must still have focus.
 focus_is_target || none changed
-hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"down\", window = \"address:$addr\" })" >/dev/null 2>&1
-sleep 0.05
-hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"up\", window = \"address:$addr\" })" >/dev/null 2>&1
+run_bg hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"down\", window = \"address:$addr\" })" >/dev/null 2>&1
+nap 0.05
+run_bg hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"up\", window = \"address:$addr\" })" >/dev/null 2>&1
 
 changed=0
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
-  sleep 0.05
+  nap 0.05
   if (( $(wc -l <"$ev") > base )); then changed=1; break; fi
 done
 (( changed )) || none unchanged
-sleep 0.05
+nap 0.05
 emit_image
 emit_text clipboard
 none empty

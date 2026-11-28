@@ -148,7 +148,7 @@ Where the item comes from:
 
 1. The PRIMARY selection (highlighted text) is used first. It needs no keystroke, so it works in terminals and in any app that fills it.
 2. If nothing is highlighted, and only if the focused window is a known GUI app, the plugin sends Ctrl+C to that exact window and uses the clipboard if the app replaced it. The window is inspected when the command starts, must still have focus at the moment of sending, and receives both halves of the key by address; if focus moved, nothing is sent. If the clipboard was not replaced, the picker says "Nothing new copied" and saves nothing.
-3. Any other window, an unreadable window, or an empty class gets no keystroke, and the picker says "Nothing selected".
+3. Any other window, an unreadable window, or an empty class gets no keystroke, and the picker says "Nothing selected". XWayland windows never get the fallback either (Hyprland sends a targeted shortcut to the current XWayland client, not necessarily that window); the highlighted-text path works for them as usual.
 
 The known GUI apps are browsers (Chromium, Chrome, Brave, Firefox and relatives), Claude Desktop, Obsidian, common file managers, editors and document viewers; terminals are never on the list. To allow another app, add its window class (as `hyprctl activewindow` shows it) to the optional `ctrlCClasses` array in OmaPegui's entry in `~/.config/omarchy/shell.json`: up to 50 plain strings of at most 80 characters, anything else is ignored.
 
