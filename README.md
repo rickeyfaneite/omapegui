@@ -25,7 +25,7 @@ OmaPegui is a clipboard history panel for the Omarchy shell. It slides up from t
 
 ## Requirements
 
-- Omarchy 4.5 (built and tested on Omarchy 4.5 with Quickshell 0.3.2 and Hyprland 0.56). Other versions are untested.
+- Omarchy 4.5 or newer. Tested on Omarchy 4.6.0rc1 with Quickshell 0.3.2 and Hyprland 0.57.2; other versions are untested.
 - Omarchy's built-in clipboard plugin (`omarchy.clipboard`) must stay enabled. OmaPegui reads the history file it writes (`~/.local/state/omarchy/clipboard-history.json`) and the images it saves.
 - `wl-clipboard` (`wl-copy`) and `wtype`. The built-in clipboard panel uses the same two tools, so they are normally already installed.
 - `bash`, the coreutils (`stat`, `realpath`, `mktemp`) and `file`, used by the helper scripts.
