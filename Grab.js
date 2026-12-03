@@ -232,7 +232,7 @@ function resultActions(ok, item, gen, currentGen) {
 // The helper (grab.sh) answers with one header line, then, for text, the text:
 //   OMAPEGUI-GRAB kind=text src=primary
 //   OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=<64 hex>.png
-//   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed
+//   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive
 // Returns { kind, src, mime, name, text } or null when it is not that shape.
 var imageNamePattern = /^[0-9a-f]{32,64}\.(png|jpg|webp|gif)$/
 var imageMimes = ["image/png", "image/jpeg", "image/webp", "image/gif"]
@@ -253,7 +253,7 @@ function parseGrab(output) {
   var none = function(reason) { return { kind: "none", src: src, mime: "", name: "", text: "", reason: reason } }
   if (fields.kind === "none") {
     var r = fields.reason
-    return none(r === "unchanged" || r === "toolarge" || r === "changed" ? r : "empty")
+    return none(r === "unchanged" || r === "toolarge" || r === "changed" || r === "sensitive" ? r : "empty")
   }
   if (fields.kind === "text") {
     if (body.trim() === "") return none("empty")
@@ -292,6 +292,7 @@ function noneMessage(g) {
   if (!g) return "Could not read the selection"
   if (g.reason === "unchanged") return "Nothing new copied"
   if (g.reason === "toolarge") return "Too large (1 MiB max)"
+  if (g.reason === "sensitive") return "Sensitive content skipped"
   return "Nothing selected"
 }
 

@@ -167,11 +167,29 @@ if [[ $watch == 1 ]]; then
   # a watcher that takes its time to stop once asked to (cleanup must wait for it)
   [[ -f $W/stubborn ]] && trap 'sleep 1.5; exit 0' TERM
   last=0
-  while true; do n=$(wc -l < "$W/events" 2>/dev/null || echo 0); n=${n// /}; if (( n > last )); then last=$n; "$@"; fi; sleep 0.03; done
+  while true; do
+    n=$(wc -l < "$W/events" 2>/dev/null || echo 0); n=${n// /}
+    if (( n > last )); then
+      last=$n
+      # the event's own data on the handler's stdin (the default type: text if offered, else the first type), and its state
+      if grep -qi '^text/plain' "$W/types" 2>/dev/null; then cat "$W/clip.text" > "$W/feed" 2>/dev/null; else f=$(head -n1 "$W/types" 2>/dev/null); cat "$W/clip.${f//\//_}" > "$W/feed" 2>/dev/null; fi
+      echo 0 > "$W/hl.n"; echo on > "$W/hl.on"
+      CLIPBOARD_STATE=$(cat "$W/state" 2>/dev/null || echo data) "$@" < "$W/feed"
+      rm -f "$W/hl.on"
+    fi
+    sleep 0.03
+  done
 fi
 # a slow transfer: record this process and block (reads only, not the type list)
 if [[ ${list:-0} != 1 && -f $W/slow ]]; then echo $$ >> "$W/pids"; exec sleep 30; fi
-if [[ ${list:-0} == 1 ]]; then [[ $primary == 1 ]] && { [[ -s $W/primary ]] && echo text/plain; exit 0; }; [[ -s $W/types ]] && cat "$W/types" || exit 1; exit 0; fi
+if [[ ${list:-0} == 1 ]]; then
+  echo "list primary=$primary" >> "$W/list.log"
+  # the offer can change while a handler (copy) or a read (primary) is under way: Nth call overrides
+  if [[ $primary == 1 ]]; then k=$(cat "$W/pl.n" 2>/dev/null || echo 0); echo $((k+1)) > "$W/pl.n"; [[ -f $W/primary.types.$((k+1)) ]] && { cat "$W/primary.types.$((k+1))"; exit 0; }
+  elif [[ -f $W/hl.on ]]; then k=$(cat "$W/hl.n"); echo $((k+1)) > "$W/hl.n"; [[ -f $W/types.h$((k+1)) ]] && { cat "$W/types.h$((k+1))"; exit 0; }; fi
+fi
+if [[ ${list:-0} == 1 ]]; then [[ $primary == 1 ]] && [[ -f $W/primary.types ]] && { cat "$W/primary.types"; exit 0; }; [[ $primary == 1 ]] && { [[ -s $W/primary ]] && echo text/plain; exit 0; }; [[ -s $W/types ]] && cat "$W/types" || exit 1; exit 0; fi
+echo "read primary=$primary" >> "$W/read.log"
 if [[ $primary == 1 ]]; then [[ -s $W/primary ]] && cat "$W/primary" || exit 1; exit 0; fi
 case $type in text | text/plain) cat "$W/clip.text" 2>/dev/null || exit 1 ;; *) cat "$W/clip.${type//\//_}" 2>/dev/null || exit 1 ;; esac
 S
@@ -193,6 +211,7 @@ case $* in
       [[ -f $W/after ]] && cp "$W/after" "$W/clip.text"
       [[ -f $W/after.types ]] && cp "$W/after.types" "$W/types"
       [[ -f $W/after.image ]] && cp "$W/after.image" "$W/clip.image_png"
+      [[ -f $W/after.state ]] && cp "$W/after.state" "$W/state"
       [[ ! -f $W/no-event ]] && echo x >> "$W/events"
     fi ;;
 esac
@@ -256,6 +275,58 @@ reset_wl; printf 'image/png\n' > "$W/types"; head -c 9437184 /dev/zero > "$W/cli
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge" ]] && ok "a 9 MiB image -> Too large" || { bad "image toolarge"; echo "$out"; }
 [[ $(leftover) == 0 ]] && ok "no temp files left after copy mode" || bad "temp left after copy"
 chk "bad mode refused" 2 "$P/grab.sh" nonsense
+
+echo "---- grab.sh: sensitive selections are never read, previewed or saved"
+HINT=x-kde-passwordManagerHint
+nimg() { ls -A "$S/images" | wc -l | tr -d ' '; }
+reads() { [[ -f $W/read.log ]] && wc -l < "$W/read.log" | tr -d ' ' || echo 0; }
+# (a) an ordinary selection still comes through, and is listed before it is read
+reset_wl; printf 'highlighted' > "$W/primary"
+out=$("$P/grab.sh" primary); [[ $out == $'OMAPEGUI-GRAB kind=text src=primary\nhighlighted' ]] && ok "ordinary PRIMARY text still works" || { bad "ordinary primary"; echo "$out"; }
+[[ $(grep -c 'primary=1' "$W/list.log") == 2 ]] && ok "PRIMARY types are listed before and after the one read" || bad "primary listing count: $(cat "$W/list.log")"
+# (b) the hint in PRIMARY: refused before any read
+reset_wl; printf 'hunter2' > "$W/primary"; printf 'text/plain\n%s\n' "$HINT" > "$W/primary.types"
+out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "hint in PRIMARY -> reason=sensitive" || { bad "primary hint"; echo "$out"; }
+[[ $(reads) == 0 ]] && ok "PRIMARY with the hint: the content was never read" || bad "content was read"
+[[ $(leftover) == 0 ]] && ok "PRIMARY with the hint: no temp file left" || bad "temp left"
+# (b) the hint in the clipboard (copy mode)
+reset_wl; n0=$(nimg); printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'hunter2' > "$W/after"; printf 'text/plain\n%s\n' "$HINT" > "$W/after.types"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "hint in the clipboard -> reason=sensitive" || { bad "clipboard hint"; echo "$out"; }
+[[ $(reads) == 0 && $(leftover) == 0 ]] && ok "clipboard with the hint: nothing read through wl-paste, no temp file left" || bad "clipboard hint leftovers"
+# (e) a sensitive image: nothing in the images folder
+reset_wl; printf 'image/png\n' > "$W/types"; printf 'PNGBYTES' > "$W/clip.image_png"; printf 'SECRETPNG' > "$W/after.image"; printf 'image/png\n%s\n' "$HINT" > "$W/after.types"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" && $(nimg) == $n0 ]] && ok "a sensitive image is refused and nothing is written to the images folder" || { bad "sensitive image"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "sensitive image: no temp file left" || bad "temp left (image)"
+# (c) the offer turns sensitive between the listing and the read
+reset_wl; printf 'highlighted' > "$W/primary"; printf 'text/plain\n' > "$W/primary.types.1"; printf 'text/plain\n%s\n' "$HINT" > "$W/primary.types.2"
+out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "PRIMARY turned sensitive during the read -> refused" || { bad "primary flip"; echo "$out"; }
+reset_wl; printf 'highlighted' > "$W/primary"; printf 'text/plain\n' > "$W/primary.types.1"; printf 'text/plain\nimage/png\n' > "$W/primary.types.2"
+out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "PRIMARY offer changed during the read -> changed" || { bad "primary changed"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "no temp file left after a discarded PRIMARY read" || bad "temp left (primary flip)"
+reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'pw' > "$W/after"; printf 'text/plain\n' > "$W/after.types"
+printf 'text/plain\n' > "$W/types.h1"; printf 'text/plain\n%s\n' "$HINT" > "$W/types.h2"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "copy: offer turned sensitive during the handler's read -> refused" || { bad "copy flip"; echo "$out"; }
+reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'pw' > "$W/after"; printf 'text/plain\n' > "$W/after.types"
+printf 'text/plain\n' > "$W/types.h1"; printf 'text/plain\ntext/html\n' > "$W/types.h2"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "copy: offer replaced during the handler's read -> changed" || { bad "copy changed"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "no temp file left after a discarded copy event" || bad "temp left (copy flip)"
+# (d) the event's own CLIPBOARD_STATE decides whether any data is taken
+reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'pw' > "$W/after"; printf 'text/plain\n' > "$W/after.types"; printf 'sensitive' > "$W/after.state"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "CLIPBOARD_STATE=sensitive -> reason=sensitive" || { bad "state sensitive"; echo "$out"; }
+[[ $(wc -l < "$W/list.log" | tr -d ' ') == 1 && $(reads) == 0 ]] && ok "state sensitive: the handler took no data and did not even list types" || bad "handler touched the selection: $(cat "$W/list.log")"
+for st in clear nil; do
+  reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'x' > "$W/after"; printf 'text/plain\n' > "$W/after.types"; printf '%s' "$st" > "$W/after.state"
+  out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "CLIPBOARD_STATE=$st -> no data taken" || { bad "state $st"; echo "$out"; }
+done
+reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'new' > "$W/after"; printf 'text/plain\n' > "$W/after.types"; printf 'data' > "$W/after.state"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nnew' ]] && ok "CLIPBOARD_STATE=data -> the event's own data is used" || { bad "state data"; echo "$out"; }
+# the data is the event's, not a later read: the clipboard changing after the event cannot change what is returned
+reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'event data' > "$W/after"; printf 'text/plain\n' > "$W/after.types"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nevent data' ]] && ok "copy: the text is what the event delivered" || { bad "event data"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "copy: no temp file or event folder left" || bad "temp left (copy)"
+# an identical re-copy with an initial event present still counts as new
+reset_wl; printf 'text/plain\n' > "$W/types"; printf 'same' > "$W/clip.text"; echo x > "$W/events"; printf 'same' > "$W/after"; printf 'text/plain\n' > "$W/after.types"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nsame' ]] && ok "copy: identical re-copy still counted with the new handler" || { bad "recopy"; echo "$out"; }
 
 echo "---- grab.sh: deadlines and termination leave nothing behind"
 alive() { local p; for p in $(cat "$W/pids" 2>/dev/null); do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }

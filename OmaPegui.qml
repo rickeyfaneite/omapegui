@@ -318,7 +318,7 @@ Item {
         var g = ok1 ? Grab.parseGrab(out1) : null
         if (g && g.kind !== "none") { finish(g, ""); return }
         if (!g) { finish(null, "Could not read the selection"); return }
-        if (g.reason === "toolarge" || !decision.ctrlC) { finish(null, Grab.noneMessage(g)); return }
+        if (g.reason === "toolarge" || g.reason === "sensitive" || !decision.ctrlC) { finish(null, Grab.noneMessage(g)); return }
         root.runCapture([root.grabScript, "copy", decision.address], 9000, function(ok2, out2) {
           var c = ok2 ? Grab.parseGrab(out2) : null
           if (!c) finish(null, "Could not read the selection")
