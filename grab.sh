@@ -8,7 +8,7 @@
 #
 #   OMAPEGUI-GRAB kind=text src=primary|clipboard
 #   OMAPEGUI-GRAB kind=image src=clipboard mime=<type> name=<hash>.<ext>
-#   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive
+#   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported
 #
 # The plugin decides whether Ctrl+C may be sent at all (an allowlist of native
 # Wayland window classes); this script only refuses to send it unless that same
@@ -22,6 +22,11 @@
 # removed. An image is written to the plugin's images folder under its final name
 # (the plugin removes it again if the user cancels). Nothing is ever put on the
 # clipboard here.
+#
+# Copy mode needs wl-clipboard 2.3 or newer (older releases report CLIPBOARD_STATE=data even
+# for a hinted offer); on older or unparseable versions it answers reason=unsupported and
+# reads nothing. PRIMARY has no event, so it relies on its own list, read once, list again
+# protection plus the same hint check, and needs no particular version.
 #
 # Sensitivity: a selection that offers the x-kde-passwordManagerHint type (what password
 # managers set, and what stock Omarchy's capture.sh honours through CLIPBOARD_STATE) is
@@ -45,6 +50,7 @@ tmp=""
 aux=""
 ev=""
 staged=""
+watcher=""
 bg=()
 
 # Every pid under the given ones, each parent before its children.
@@ -64,8 +70,11 @@ cleanup() {
   trap '' TERM INT HUP
   trap - EXIT
   local all p
+  # Freeze the watcher first so it cannot start another handler while the tree is counted.
+  [[ -n $watcher ]] && kill -STOP "$watcher" 2>/dev/null
   all=$(descendants ${bg[@]+"${bg[@]}"})
   for p in $all; do kill -TERM "$p" 2>/dev/null; done
+  for p in $all; do kill -CONT "$p" 2>/dev/null; done
   sleep 0.5
   for p in $all; do kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null; done
   for p in ${bg[@]+"${bg[@]}"}; do wait "$p" 2>/dev/null; done
@@ -177,35 +186,64 @@ focus_is_target() {
 
 focus_is_target || none changed
 
-# Each selection event runs this handler, whose stdin is the data of that very event.
-# It appends to "started" first and to "log" last (the verdict), so the main script
-# can tell a stale initial event from a new one and never reads a half-finished one.
-# Only CLIPBOARD_STATE=data takes data; the offered types are listed before and after.
+# wl-clipboard 2.3 or newer, or copy mode reads nothing at all.
+wl_version_ok() {
+  local v major minor
+  capture_to "$aux" timeout 3 wl-paste --version || return 1
+  v=$(grep -Eo '[0-9]+\.[0-9]+' "$aux" | head -n 1)
+  [[ $v =~ ^([0-9]+)\.([0-9]+)$ ]] || return 1
+  major=${BASH_REMATCH[1]}; minor=${BASH_REMATCH[2]}
+  (( major > 2 || (major == 2 && minor >= 3) ))
+}
+wl_version_ok || none unsupported
+
+focus_is_target || none changed
+
+# Each selection event runs this handler, in its own private folder $d/<id> (the id is
+# unique per handler), so a verdict is never paired with another event's data. "started"
+# gets the id first, "log" gets "<verdict> <id>" last. Only CLIPBOARD_STATE=data takes
+# data; the offered types are listed before and after. Text (or no image) is the event's
+# own stdin; an image-only offer (browsers add text/html next to image/png) is read
+# explicitly by type, bracketed by the same two listings.
 handler='
 d=$1 tl=$2 il=$3
-echo x >>"$d/started"
-n=$(wc -l <"$d/started" | tr -d " ")
+e=$(mktemp -d "$d/e.XXXXXX") || exit 1
+id=${e##*/}
+echo "$id" >>"$d/started"
 st=${CLIPBOARD_STATE:-nil}
+hint() { printf %s "$1" | grep -qix x-kde-passwordManagerHint; }
 if [ "$st" = data ]; then
   t1=$(timeout 3 wl-paste -l 2>/dev/null)
-  if printf %s "$t1" | grep -qix x-kde-passwordManagerHint; then st=sensitive
+  mime=
+  if hint "$t1"; then st=sensitive
+  elif printf %s "$t1" | grep -qi "^text/plain\|^UTF8_STRING\$\|^STRING\$"; then
+    timeout 3 head -c $((tl + 1)) >"$e/dat"
   else
-    lim=$il
-    printf %s "$t1" | grep -qi "^text/plain\|^UTF8_STRING\$\|^STRING\$" && lim=$tl
-    head -c $((lim + 1)) >"$d/dat.$n.part"
+    for m in image/png image/jpeg image/webp image/gif; do
+      printf %s "$t1" | grep -qx "$m" && { mime=$m; break; }
+    done
+    if [ -n "$mime" ]; then
+      timeout 3 wl-paste --type "$mime" 2>/dev/null | timeout 3 head -c $((il + 1)) >"$e/dat"
+    else st=empty; fi
+  fi
+  if [ "$st" = data ]; then
     t2=$(timeout 3 wl-paste -l 2>/dev/null)
-    if printf %s "$t2" | grep -qix x-kde-passwordManagerHint; then st=sensitive
+    if hint "$t2"; then st=sensitive
     elif [ "$t1" != "$t2" ]; then st=changed
-    else mv -f "$d/dat.$n.part" "$d/dat.$n" && printf %s "$t1" >"$d/types.$n"; fi
-    rm -f "$d/dat.$n.part"
+    else
+      printf %s "$t1" >"$e/types"
+      [ -n "$mime" ] && printf %s "$mime" >"$e/mime"
+    fi
   fi
 fi
-echo "$st" >>"$d/log"
+[ "$st" = data ] || rm -f "$e/dat"
+echo "$st $id" >>"$d/log"
 '
 ev=$(mktemp -d "${runtime%/}/omapegui-grab-ev.XXXXXX") || exit 1
 : >"$ev/started"; : >"$ev/log"
-( exec wl-paste --no-newline --watch sh -c "$handler" sh "$ev" $((text_limit)) $((image_limit)) ) >/dev/null 2>&1 &
-bg+=($!)
+( exec wl-paste --no-newline --watch sh -c "$handler" sh "$ev" $text_limit $image_limit ) >/dev/null 2>&1 &
+watcher=$!
+bg+=($watcher)
 # An initial event fires at once if the clipboard has a selection: wait until its handler
 # has started, so it counts as the old content and only later events count as new.
 capture_to "$aux" timeout 2 wl-paste -l
@@ -222,37 +260,49 @@ run_bg hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", s
 nap 0.05
 run_bg hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"up\", window = \"address:$addr\" })" >/dev/null 2>&1
 
-done_n=0
-for _ in $(seq 1 24); do
+# A new event is one whose handler started after the old ones. Then give its verdict time
+# (a big image can take a while), inside the helper's own deadline.
+n_started=0
+for _ in $(seq 1 20); do
   nap 0.05
-  done_n=$(wc -l <"$ev/log" | tr -d ' ')
-  (( done_n > base )) && break
+  n_started=$(wc -l <"$ev/started" | tr -d ' ')
+  (( n_started > base )) && break
 done
-(( done_n > base )) || none unchanged
-
-# The verdict and the data of the last event, written by its own handler.
-case $(sed -n "${done_n}p" "$ev/log") in
+(( n_started > base )) || none unchanged
+nap 0.15   # a burst of events: let the later handlers register, then take the newest
+id=$(tail -n 1 "$ev/started")
+[[ $id =~ ^e\.[A-Za-z0-9]{6}$ ]] || none changed
+st=""
+for _ in $(seq 1 60); do
+  st=$(awk -v id="$id" '$2 == id { print $1; exit }' "$ev/log")
+  [[ -n $st ]] && break
+  nap 0.05
+done
+[[ -n $st ]] || none changed
+# Another event began since: this verdict is not about the current selection.
+[[ $(tail -n 1 "$ev/started") == "$id" ]] || none changed
+case $st in
   data) ;;
   sensitive) none sensitive ;;
   changed) none changed ;;
   *) none empty ;;
 esac
-dat="$ev/dat.$done_n"
-etypes=$(<"$ev/types.$done_n") 2>/dev/null || none changed
-[[ -f $dat && ! -L $dat ]] || none changed
+dat="$ev/$id/dat"
+[[ -f $dat && ! -L $dat && -f "$ev/$id/types" && ! -L "$ev/$id/types" ]] || none changed
+etypes=$(<"$ev/$id/types")
 sensitive_in "$etypes" && none sensitive
 size=$(wc -c <"$dat")
-if text_in "$etypes"; then
-  (( size > text_limit )) && none toolarge
+if [[ -f "$ev/$id/mime" ]]; then
+  mime=$(<"$ev/$id/mime")
+  (( size > image_limit )) && none toolarge
   (( size > 0 )) || none empty
-  grep -q '[^[:space:]]' "$dat" || none empty
-  echo "OMAPEGUI-GRAB kind=text src=clipboard"
-  cat "$dat"
-  exit 0
+  stage_image "$dat" "$mime" || none empty
+  none empty
 fi
-# An image: the first offered type is the one the event delivered, so only that one counts.
-mime=$(head -n 1 <<<"$etypes")
-(( size > image_limit )) && none toolarge
+text_in "$etypes" || none empty
+(( size > text_limit )) && none toolarge
 (( size > 0 )) || none empty
-stage_image "$dat" "$mime" || none empty
-none empty
+grep -q '[^[:space:]]' "$dat" || none empty
+echo "OMAPEGUI-GRAB kind=text src=clipboard"
+cat "$dat"
+exit 0

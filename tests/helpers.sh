@@ -161,7 +161,8 @@ cat > "$T/bin/wl-paste" <<'S'
 #!/bin/bash
 # State in $W: types, clip.text, clip.image_png, primary, events (one line per selection event).
 W="$STUBDIR/wl"; primary=0; type=; watch=
-while [[ $# -gt 0 ]]; do case $1 in -p) primary=1 ;; -l) list=1 ;; -t | --type) type=$2; shift ;; --watch) shift; watch=1; break ;; esac; shift; done
+while [[ $# -gt 0 ]]; do case $1 in -p) primary=1 ;; -l) list=1 ;; --version) ver=1 ;; -t | --type) type=$2; shift ;; --watch) shift; watch=1; break ;; esac; shift; done
+if [[ ${ver:-0} == 1 ]]; then cat "$W/version" 2>/dev/null || echo "wl-paste (wl-clipboard) 2.3.0"; exit 0; fi
 if [[ $watch == 1 ]]; then
   echo $$ >> "$W/pids"
   # a watcher that takes its time to stop once asked to (cleanup must wait for it)
@@ -170,12 +171,26 @@ if [[ $watch == 1 ]]; then
   while true; do
     n=$(wc -l < "$W/events" 2>/dev/null || echo 0); n=${n// /}
     if (( n > last )); then
+      for ((k=last+1; k<=n; k++)); do
+        # the event's own data on the handler's stdin: the default type is text/plain, else text/html, else the first offered
+        if [[ ! -f $W/feed.$k ]]; then
+          if grep -qi '^text/plain' "$W/types" 2>/dev/null; then cat "$W/clip.text" > "$W/feed.$k" 2>/dev/null
+          elif grep -qi '^text/html' "$W/types" 2>/dev/null; then cat "$W/clip.text_html" > "$W/feed.$k" 2>/dev/null
+          else f=$(head -n1 "$W/types" 2>/dev/null); cat "$W/clip.${f//\//_}" > "$W/feed.$k" 2>/dev/null; fi
+        fi
+        st=$(cat "$W/state" 2>/dev/null || echo data)
+        if [[ -f $W/concurrent ]]; then
+          # handlers overlap; a delay holds back the launch (launchdelay.K) or the data on stdin (delay.K)
+          ( [[ -f $W/launchdelay.$k ]] && sleep "$(cat "$W/launchdelay.$k")"
+            { [[ -f $W/delay.$k ]] && sleep "$(cat "$W/delay.$k")"; cat "$W/feed.$k"; } | CLIPBOARD_STATE=$st "$@" ) &
+          echo $! >> "$W/pids"; sleep 0.05
+        else
+          echo 0 > "$W/hl.n"; echo on > "$W/hl.on"
+          CLIPBOARD_STATE=$st "$@" < "$W/feed.$k"
+          rm -f "$W/hl.on"
+        fi
+      done
       last=$n
-      # the event's own data on the handler's stdin (the default type: text if offered, else the first type), and its state
-      if grep -qi '^text/plain' "$W/types" 2>/dev/null; then cat "$W/clip.text" > "$W/feed" 2>/dev/null; else f=$(head -n1 "$W/types" 2>/dev/null); cat "$W/clip.${f//\//_}" > "$W/feed" 2>/dev/null; fi
-      echo 0 > "$W/hl.n"; echo on > "$W/hl.on"
-      CLIPBOARD_STATE=$(cat "$W/state" 2>/dev/null || echo data) "$@" < "$W/feed"
-      rm -f "$W/hl.on"
     fi
     sleep 0.03
   done
@@ -213,6 +228,7 @@ case $* in
       [[ -f $W/after.image ]] && cp "$W/after.image" "$W/clip.image_png"
       [[ -f $W/after.state ]] && cp "$W/after.state" "$W/state"
       [[ ! -f $W/no-event ]] && echo x >> "$W/events"
+      [[ -f $W/burst ]] && echo x >> "$W/events"
     fi ;;
 esac
 exit 0
@@ -359,6 +375,70 @@ for i in $(seq 1 24); do kill -0 $gp 2>/dev/null || break; sleep 0.25; done   # 
 kill -0 $gp 2>/dev/null && { bad "the helper is still running"; kill -9 $gp; } || ok "cleanup finished despite TERMs (outside, and the deadline timer's) arriving while it ran"
 settle_check "TERM during cleanup"
 rm -f "$W/stubborn"
+
+echo "---- grab.sh: offers, pairing, version gate, slow transfers"
+setcopy() { reset_wl; printf '%s\n' "$1" > "$W/types"; printf '%s\n' "$1" > "$W/after.types"; printf 'old' > "$W/clip.text"; }
+# browser-style offer: text/html first, then image/png, no text/plain -> the image wins
+setcopy $'text/html\nimage/png'; printf '<img src=x>' > "$W/clip.text_html"; printf 'PNGBYTES' > "$W/clip.image_png"; printf 'BROWSERPNG' > "$W/after.image"
+out=$("$P/grab.sh" copy 0xAAAA); name=$(printf BROWSERPNG | sha256sum | cut -d' ' -f1).png
+[[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" && $(cat "$S/images/$name") == BROWSERPNG ]] && ok "browser offer (text/html + image/png): the PNG is saved, not the HTML" || { bad "browser offer"; echo "$out"; }
+# screenshot-style offer: image/png only
+setcopy 'image/png'; printf 'SHOTPNG' > "$W/after.image"
+out=$("$P/grab.sh" copy 0xAAAA); name=$(printf SHOTPNG | sha256sum | cut -d' ' -f1).png
+[[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" ]] && ok "screenshot offer (image/png only): saved" || { bad "screenshot offer"; echo "$out"; }
+# file manager: uri-list and plain text: text wins
+setcopy $'text/uri-list\ntext/plain\nx-special/gnome-copied-files'; printf 'file:///home/a/b.txt' > "$W/after"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nfile:///home/a/b.txt' ]] && ok "file-manager offer: the text is used" || { bad "file manager offer"; echo "$out"; }
+# text and an image together: text wins
+setcopy $'text/plain\nimage/png'; printf 'caption' > "$W/after"; printf 'PNGX' > "$W/after.image"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\ncaption' ]] && ok "text next to an image: text wins as before" || { bad "text+image"; echo "$out"; }
+# text/html alone is not an image and not plain text
+setcopy 'text/html'; printf '<b>x</b>' > "$W/clip.text_html"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "text/html alone: nothing to save" || { bad "html only"; echo "$out"; }
+# text-only offer
+setcopy 'text/plain'; printf 'just text' > "$W/after"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\njust text' ]] && ok "text-only offer" || { bad "text only"; echo "$out"; }
+# the event delivered text, but the selection listed afterwards is another one
+setcopy 'text/plain'; printf 'text of the event' > "$W/after"; printf 'application/x-foo\n' > "$W/types.h1"; printf 'application/x-foo\n' > "$W/types.h2"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "types changed to another selection between event and listing: the event's text is not used" || { bad "other selection"; echo "$out"; }
+setcopy 'text/plain'; printf 'text of the event' > "$W/after"; printf 'text/plain\n%s\n' "$HINT" > "$W/types.h1"; printf 'text/plain\n%s\n' "$HINT" > "$W/types.h2"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "the selection became sensitive before the listing: refused" || { bad "sensitive before listing"; echo "$out"; }
+
+# two handlers overlapping and finishing out of order: the verdict goes with its own data
+setcopy 'text/plain'; touch "$W/concurrent" "$W/burst"; printf 'first' > "$W/feed.1"; printf 'second' > "$W/feed.2"; echo 1 > "$W/delay.2"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nsecond' ]] && ok "the newest event's verdict is paired with its own (slower) data" || { bad "out of order A"; echo "$out"; }
+setcopy 'text/plain'; touch "$W/concurrent" "$W/burst"; printf 'first' > "$W/feed.1"; printf 'second' > "$W/feed.2"; echo 1 > "$W/delay.1"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nsecond' ]] && ok "an older, slower handler never supplies the newest event's data" || { bad "out of order B"; echo "$out"; }
+# a newer event begins while the verdict is being read: not about the current selection
+setcopy 'text/plain'; touch "$W/concurrent" "$W/burst"; printf 'first' > "$W/feed.1"; printf 'second' > "$W/feed.2"; echo 0.8 > "$W/delay.1"; echo 0.4 > "$W/launchdelay.2"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "more events started after the verdict's event -> changed" || { bad "newer event"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "no temp file or folder left after overlapping handlers" || bad "temp left (overlap)"
+
+# the version gate
+for v in "wl-paste (wl-clipboard) 2.2.1" "wl-paste 2.0" "no version here" ""; do
+  setcopy 'text/plain'; printf '%s\n' "$v" > "$W/version"; printf 'new' > "$W/after"
+  out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=unsupported" ]] && ok "version [$v] -> unsupported" || { bad "version [$v]"; echo "$out"; }
+  [[ $(reads) == 0 && ! -f $W/list.log ]] && ! grep -q send_key_state "$STUBLOG" && ok "version [$v]: nothing read, listed or sent" || bad "version [$v]: the helper went on"
+done
+for v in "wl-paste (wl-clipboard) 2.3.0" "wl-paste 2.10.1" "wl-paste 3.0.0"; do
+  setcopy 'text/plain'; printf '%s\n' "$v" > "$W/version"; printf 'new' > "$W/after"
+  out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nnew' ]] && ok "version [$v] -> copy mode works" || { bad "version [$v]"; echo "$out"; }
+done
+setcopy 'text/plain'; printf '%s\n' "wl-paste 2.2.1" > "$W/version"; printf 'highlighted' > "$W/primary"
+out=$("$P/grab.sh" primary); [[ $out == $'OMAPEGUI-GRAB kind=text src=primary\nhighlighted' ]] && ok "PRIMARY needs no particular version" || { bad "primary on old version"; echo "$out"; }
+
+# a slow transfer (about 2 s) is waited for, not reported as nothing new
+setcopy 'text/plain'; touch "$W/concurrent"; printf 'a slow selection' > "$W/feed.1"; echo 2 > "$W/delay.1"
+start=$(date +%s); out=$("$P/grab.sh" copy 0xAAAA); el=$(( $(date +%s) - start ))
+[[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\na slow selection' ]] && ok "a transfer of about 2 s still delivers (took $el s)" || { bad "slow transfer"; echo "$out"; }
+
+# TERM while a handler is running: no child, no folder
+setcopy 'text/plain'; : > "$W/pids"; touch "$W/concurrent"; printf 'x' > "$W/feed.1"; echo 10 > "$W/delay.1"
+"$P/grab.sh" copy 0xAAAA >/dev/null 2>&1 & gp=$!; sleep 1.2
+pgrep -f omapegui-grab-ev >/dev/null && ok "a handler was running when the signal came" || bad "no handler was running"
+kill -TERM $gp; wait $gp 2>/dev/null
+settle_check "TERM during a handler run"
+pgrep -f omapegui-grab-ev >/dev/null && bad "a handler process survives" || ok "no handler process survives"
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"

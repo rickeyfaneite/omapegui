@@ -475,6 +475,7 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=toolarge")), "Too large (1 MiB max)")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=sensitive")), "Sensitive content skipped")
   assert.strictEqual(G.parseGrab("OMAPEGUI-GRAB kind=none reason=sensitive").reason, "sensitive")
+  assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=unsupported")), "Needs wl-clipboard 2.3 or newer")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=empty")), "Nothing selected")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=changed")), "Nothing selected")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none")), "Nothing selected")
