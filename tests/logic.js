@@ -483,6 +483,8 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.strictEqual(G.parseGrab("OMAPEGUI-GRAB kind=text src=clipboard\nx").src, "clipboard")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=failed")), "Could not copy from that window")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=toolarge limit=pixels")), "Image too large (pixel limit)")
+  assert.strictEqual(G.parseGrab("OMAPEGUI-GRAB kind=none reason=unreadable").reason, "unreadable")
+  assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=unreadable")), "Could not read the image size")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=toolarge")), "Too large (1 MiB max)")
   const img = (extra) => G.parseGrab("OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=" + "a".repeat(64) + ".png" + extra)
   assert.deepStrictEqual([img(" width=1920 height=1080").width, img(" width=1920 height=1080").height], [1920, 1080])

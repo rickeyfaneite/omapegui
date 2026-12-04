@@ -223,7 +223,7 @@ function resultActions(ok, item, gen, currentGen) {
 // The helper (grab.sh) answers with one header line, then, for text, the text:
 //   OMAPEGUI-GRAB kind=text src=primary|clipboard|copied
 //   OMAPEGUI-GRAB kind=image src=clipboard|copied mime=image/png name=<64 hex>.png
-//   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported|failed
+//   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported|failed|unreadable
 // Returns { kind, src, mime, name, text } or null when it is not that shape.
 var imageNamePattern = /^[0-9a-f]{32,64}\.(png|jpg|webp|gif)$/
 var imageMimes = ["image/png", "image/jpeg", "image/webp", "image/gif"]
@@ -244,7 +244,7 @@ function parseGrab(output) {
   var none = function(reason) { return { kind: "none", src: src, mime: "", name: "", text: "", reason: reason } }
   if (fields.kind === "none") {
     var r = fields.reason
-    var nn = none(r === "unchanged" || r === "toolarge" || r === "changed" || r === "sensitive" || r === "unsupported" || r === "failed" ? r : "empty")
+    var nn = none(r === "unchanged" || r === "toolarge" || r === "changed" || r === "sensitive" || r === "unsupported" || r === "failed" || r === "unreadable" ? r : "empty")
     nn.limit = fields.limit === "pixels" ? "pixels" : ""
     return nn
   }
@@ -315,6 +315,7 @@ function noneMessage(g) {
   if (g.reason === "sensitive") return "Sensitive content skipped"
   if (g.reason === "unsupported") return "Needs wl-clipboard 2.3 or newer"
   if (g.reason === "failed") return "Could not copy from that window"
+  if (g.reason === "unreadable") return "Could not read the image size"
   return "Nothing selected"
 }
 

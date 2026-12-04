@@ -561,7 +561,7 @@ imgcase() {
   case $want in
     ok:*) [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=$mime name=$name width=${want#ok:}" ]] && ok "$label: accepted" || { bad "$label"; echo "$out"; } ;;
     pixels) [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge limit=pixels" && $(nimg) == $before ]] && ok "$label: over budget -> toolarge (pixel limit), nothing staged" || { bad "$label"; echo "$out"; } ;;
-    closed) [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" && $(nimg) == $before ]] && ok "$label: size unreadable -> refused, nothing staged" || { bad "$label"; echo "$out"; } ;;
+    closed) [[ $out == "OMAPEGUI-GRAB kind=none reason=unreadable" && $(nimg) == $before ]] && ok "$label: size unreadable -> refused, nothing staged" || { bad "$label"; echo "$out"; } ;;
   esac
 }
 FX="$T/fixtures"; mkdir -p "$FX"
@@ -590,6 +590,38 @@ mk_png 100 100 | head -c 20 > "$FX/a"; imgcase "png cut off inside the header" i
 mk_png 0 100 > "$FX/a"; imgcase "png whose width field is zero" image/png "$FX/a" closed
 mk_png 100 0 > "$FX/a"; imgcase "png whose height field is zero" image/png "$FX/a" closed
 mk_gif 0 0 > "$FX/a"; imgcase "gif of size zero" image/gif "$FX/a" closed
+
+# ---- hand-built bytes for the harder header cases
+sof_seg() { # MARKER-BYTE HEIGHT WIDTH: ff, the marker, a 17-byte frame header
+  printf "\\xff\\x$1"; printf '\0\x11\x08'; printf "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' $(( $2 >> 8 & 255 )) $(( $2 & 255 )) $(( $3 >> 8 & 255 )) $(( $3 & 255 )))"; printf '\x03\x01\x22\0\x02\x11\x01\x03\x11\x01'; }
+APP0='\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0'
+# an EXIF segment that carries its own 16x16 thumbnail (with its own SOF) before the real frame header
+{ printf '\xff\xd8'; printf '\xff\xe1\0\x1dExif\0\0'; printf '\xff\xd8\xff\xc0\0\x11\x08\0\x10\0\x10\x03\x01\x22\0\x02\x11\x01\x03\x11\x01'; sof_seg c0 3000 4000; printf 'tinybody'; } > "$FX/a"
+imgcase "jpeg: the EXIF thumbnail's SOF is skipped, the main frame (4000x3000) is reported" image/jpeg "$FX/a" "ok:4000 height=3000"
+{ printf '\xff\xd8'; printf "$APP0"; printf '\xff\xff\xff\xff'; sof_seg c0 600 800; printf 'tinybody'; } > "$FX/a"
+imgcase "jpeg: fill bytes before the marker" image/jpeg "$FX/a" "ok:800 height=600"
+{ printf '\xff\xd8\xff\x01\xff\xd0\xff\xd3'; printf "$APP0"; printf '\xff\x01'; sof_seg c1 600 800; printf 'tinybody'; } > "$FX/a"
+imgcase "jpeg: standalone markers (ff 01, ff d0) before the frame header, SOF1" image/jpeg "$FX/a" "ok:800 height=600"
+{ printf '\xff\xd8\xff\xe0\xff\xff'; head -c 65533 /dev/zero; sof_seg c0 600 800; } > "$FX/a"
+imgcase "jpeg: more than 64 KiB of segments before any frame header" image/jpeg "$FX/a" closed
+{ printf '\xff\xd8'; printf "$APP0"; sof_seg c0 0 800; printf 'tinybody'; } > "$FX/a"
+imgcase "jpeg: DNL-style frame height 0" image/jpeg "$FX/a" closed
+{ printf 'RIFF\x20\0\0\0WEBPVP8 \x14\0\0\0\x90\x01\0\x9d\x01\x2b'; le16 600; le16 400; printf 'tinybody'; } > "$FX/a"
+imgcase "webp lossy with a wrong start code" image/webp "$FX/a" closed
+{ printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0'; le24 99; le24 99; printf 'ANIM tinybody'; } > "$FX/a"
+imgcase "webp VP8X with the animation flag set: the canvas (100x100) is used" image/webp "$FX/a" "ok:100 height=100"
+# a hostile JPEG must be refused quickly (the old walk forked one od per step)
+now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
+mk_png 0 100 > "$FX/base"; setclip image/png; cp "$FX/base" "$W/clip.image_png"; t0=$(now); "$P/grab.sh" clipboard >/dev/null; t1=$(now)
+base_t=$(perl -e "printf '%.3f', $t1 - $t0")
+{ printf '\xff\xd8'; head -c 70000 /dev/zero | LC_ALL=C tr '\0' '\377'; } > "$FX/a"
+setclip image/jpeg; cp "$FX/a" "$W/clip.image_jpeg"; t0=$(now); out=$("$P/grab.sh" clipboard); t1=$(now)
+el=$(perl -e "printf '%.3f', $t1 - $t0")
+[[ $out == "OMAPEGUI-GRAB kind=none reason=unreadable" ]] && ok "jpeg of only fill bytes: unreadable" || { bad "fill bytes"; echo "$out"; }
+perl -e "exit(($el - $base_t) < 1.0 ? 0 : 1)" && ok "fill-byte jpeg refused within a second of a trivial refusal ($el s vs $base_t s)" || bad "fill-byte jpeg too slow: $el s vs $base_t s"
+{ printf '\xff\xd8'; for i in $(seq 1 3000); do printf '\xff\x01'; done; sof_seg c0 600 800; } > "$FX/a"
+setclip image/jpeg; cp "$FX/a" "$W/clip.image_jpeg"; t0=$(now); out=$("$P/grab.sh" clipboard); t1=$(now); el=$(perl -e "printf '%.3f', $t1 - $t0")
+[[ $out == "OMAPEGUI-GRAB kind=none reason=unreadable" ]] && perl -e "exit(($el - $base_t) < 1.0 ? 0 : 1)" && ok "jpeg of repeated ff 01 beyond the step cap: unreadable, fast ($el s)" || { bad "ff01 run ($el s)"; echo "$out"; }
 # the copy path stages through the same check
 setcopy 'image/png'; mk_png 30000 30000 > "$W/after.image"; n0=$(nimg)
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge limit=pixels" && $(nimg) == $n0 ]] && ok "copy mode: a bomb PNG is refused the same way" || { bad "copy bomb"; echo "$out"; }

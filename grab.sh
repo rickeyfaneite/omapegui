@@ -11,7 +11,7 @@
 #
 #   OMAPEGUI-GRAB kind=text src=primary|clipboard|copied
 #   OMAPEGUI-GRAB kind=image src=clipboard|copied mime=<type> name=<hash>.<ext> width=<px> height=<px>
-#   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported|failed
+#   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported|failed|unreadable
 #
 # The plugin decides whether Ctrl+C may be sent at all (only classes the owner opted
 # in); this script only refuses to send it unless that same
@@ -130,7 +130,8 @@ rd() {
 img_w=0
 img_h=0
 image_dims() {
-  local f=$1 mime=$2 pos=2 m len v
+  local f=$1 mime=$2 pos=2 m len v n steps=0
+  local -a J
   img_w=0; img_h=0
   case $mime in
     image/png)   # IHDR is the first chunk: type at 12-15, width 16-19, height 20-23 (big-endian)
@@ -156,24 +157,27 @@ image_dims() {
         v=$(( R[1] | (R[2] << 8) | (R[3] << 16) | (R[4] << 24) ))
         img_w=$(( (v & 16383) + 1 )); img_h=$(( ((v >> 14) & 16383) + 1 ))
       else return 1; fi ;;
-    image/jpeg)  # walk the marker segments in the first 64 KiB up to a start-of-frame
-      rd "$f" 0 2 || return 1
-      (( R[0] == 255 && R[1] == 216 )) || return 1
-      while (( pos < 65536 )); do
-        rd "$f" "$pos" 4 || return 1
-        (( R[0] == 255 )) || return 1
-        m=${R[1]}
-        if (( m == 255 )); then pos=$((pos + 1)); continue; fi
-        if (( m == 1 || (m >= 208 && m <= 216) )); then pos=$((pos + 2)); continue; fi
-        (( m == 217 || m == 218 )) && return 1                        # end of image / scan before a frame header
-        len=$(( (R[2] << 8) | R[3] ))
+    image/jpeg)  # the first 64 KiB read once, then walked in memory (at most 1000 marker steps)
+      J=($(od -An -v -tu1 -N 65536 "$f" 2>/dev/null)); n=${#J[@]}
+      (( n >= 4 && J[0] == 255 && J[1] == 216 )) || return 1
+      pos=2
+      while :; do
+        (( ++steps > 1000 )) && return 1                                # a hostile run of fill bytes or ff 01
+        (( pos + 1 < n )) || return 1
+        (( J[pos] == 255 )) || return 1
+        m=${J[pos + 1]}
+        if (( m == 255 )); then pos=$((pos + 1)); continue; fi         # fill byte
+        if (( m == 1 || (m >= 208 && m <= 216) )); then pos=$((pos + 2)); continue; fi   # standalone markers
+        (( m == 217 || m == 218 )) && return 1                          # end of image / scan before a frame header
+        (( pos + 3 < n )) || return 1
+        len=$(( (J[pos + 2] << 8) | J[pos + 3] ))
         (( len >= 2 )) || return 1
         if (( m >= 192 && m <= 207 && m != 196 && m != 200 && m != 204 )); then
-          rd "$f" $((pos + 4)) 5 || return 1
-          img_h=$(( (R[1] << 8) | R[2] )); img_w=$(( (R[3] << 8) | R[4] ))
+          (( pos + 8 < n )) || return 1
+          img_h=$(( (J[pos + 5] << 8) | J[pos + 6] )); img_w=$(( (J[pos + 7] << 8) | J[pos + 8] ))
           break
         fi
-        pos=$((pos + 2 + len))
+        pos=$((pos + 2 + len))                                          # skips whole segments: an EXIF thumbnail's own SOF is never seen
       done ;;
     *) return 1 ;;
   esac
@@ -187,7 +191,7 @@ stage_image() {
   [[ -d $base && ! -L $base && -d $dir && ! -L $dir && -O $dir && ! -L "$base/omapegui" ]] || return 1
   hash=$(sha256sum <"$src") || return 1
   hash=${hash%% *}
-  image_dims "$src" "$mime" || none empty
+  image_dims "$src" "$mime" || none unreadable
   (( img_w > max_side || img_h > max_side || img_w * img_h > max_pixels )) && none_pixels
   local dest="$dir/$hash.$ext"
   if [[ -e $dest || -L $dest ]]; then [[ -f $dest && ! -L $dest ]] || return 1; fi
