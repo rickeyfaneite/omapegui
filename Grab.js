@@ -255,7 +255,7 @@ function parseGrab(output) {
   if (fields.kind === "image") {
     if (!imageNamePattern.test(String(fields.name || "")) || imageMimes.indexOf(String(fields.mime || "")) < 0) return null
     var dim = function(v) { var n = parseInt(v, 10); return isFinite(n) && n > 0 && n < 1000000 ? n : 0 }
-    return { kind: "image", src: src, mime: fields.mime, name: fields.name, text: "", reason: "", width: dim(fields.width), height: dim(fields.height) }
+    return { kind: "image", src: src, mime: fields.mime, name: fields.name, text: "", reason: "", width: dim(fields.width), height: dim(fields.height), preview: fields.preview === "ok" ? "ok" : "none" }
   }
   return null
 }
@@ -302,6 +302,22 @@ function imageWithinBudget(item) {
   var w = item.width, h = item.height
   return typeof w === "number" && typeof h === "number" && w >= 1 && h >= 1 && w <= maxImageSide && h <= maxImageSide && w * h <= maxImagePixels
 }
+// Only formats whose decode the header budget bounds get a preview: PNG, JPEG and static
+// WebP. GIF and animated WebP never do (the decoder would run inside the shell and its frame
+// work cannot be bounded); a missing or unknown "preview" answer means none (fail closed).
+var previewMimes = ["image/png", "image/jpeg", "image/webp"]
+function imagePreviewable(item) {
+  return !!item && item.kind === "image" && item.preview === "ok" && previewMimes.indexOf(item.mime) >= 0 && imageWithinBudget(item)
+}
+var mimeLabels = { "image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WebP", "image/gif": "GIF" }
+function previewPlaceholder(item) {
+  if (!item || item.kind !== "image") return ""
+  var parts = []
+  if (mimeLabels[item.mime]) parts.push(mimeLabels[item.mime])
+  var info = imageInfo(item)
+  if (info) parts.push(info)
+  return "No preview" + (parts.length ? " (" + parts.join(", ") + ")" : "")
+}
 function imageInfo(item) {
   if (!item || item.kind !== "image" || !(item.width > 0) || !(item.height > 0)) return ""
   return item.width + " x " + item.height
@@ -339,7 +355,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imageInfo: imageInfo,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imagePreviewable: imagePreviewable, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

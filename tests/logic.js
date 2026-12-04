@@ -497,6 +497,21 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.strictEqual(G.imageWithinBudget(img(" width=12000 height=100")), true)
   assert.strictEqual(G.imageWithinBudget(img(" width=12001 height=100")), false)
   assert.strictEqual(G.imageWithinBudget(img("")), false)
+  // previews: only PNG, JPEG and static WebP, and only when the helper said preview=ok and the budget passed
+  const imgm = (mime, extra) => G.parseGrab("OMAPEGUI-GRAB kind=image src=clipboard mime=" + mime + " name=" + "a".repeat(64) + ".png" + extra)
+  for (const m of ["image/png", "image/jpeg", "image/webp"]) assert.strictEqual(G.imagePreviewable(imgm(m, " width=100 height=100 preview=ok")), true, m)
+  assert.strictEqual(G.imagePreviewable(imgm("image/gif", " width=100 height=100 preview=ok")), false)   // never, even if the header says ok
+  assert.strictEqual(G.imagePreviewable(imgm("image/gif", " width=100 height=100 preview=none")), false)
+  assert.strictEqual(G.imagePreviewable(imgm("image/webp", " width=100 height=100 preview=none")), false)   // animated
+  assert.strictEqual(G.imagePreviewable(imgm("image/png", " width=100 height=100")), false)                 // missing value
+  for (const v of ["yes", "OK", "1", "", "ok2", "none"]) assert.strictEqual(G.imagePreviewable(imgm("image/png", " width=100 height=100 preview=" + v)), false, v)
+  assert.strictEqual(G.imagePreviewable(imgm("image/png", " width=5001 height=5000 preview=ok")), false)    // over the pixel budget
+  assert.strictEqual(G.imagePreviewable(imgm("image/png", " preview=ok")), false)                           // no dimensions
+  assert.strictEqual(G.imagePreviewable({ kind: "text", preview: "ok", mime: "image/png", width: 1, height: 1 }), false)
+  assert.strictEqual(G.imagePreviewable(null), false)
+  assert.strictEqual(G.previewPlaceholder(imgm("image/gif", " width=800 height=600 preview=none")), "No preview (GIF, 800 x 600)")
+  assert.strictEqual(G.previewPlaceholder(imgm("image/webp", " preview=none")), "No preview (WebP)")
+  assert.strictEqual(G.previewPlaceholder({ kind: "text" }), "")
   assert.strictEqual(G.imageWithinBudget({ kind: "text" }), false)
   assert.strictEqual(G.imageWithinBudget(null), false)
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=unchanged")), "Nothing new copied")

@@ -10,7 +10,7 @@
 #                             this only for window classes the owner listed.
 #
 #   OMAPEGUI-GRAB kind=text src=primary|clipboard|copied
-#   OMAPEGUI-GRAB kind=image src=clipboard|copied mime=<type> name=<hash>.<ext> width=<px> height=<px>
+#   OMAPEGUI-GRAB kind=image src=clipboard|copied mime=<type> name=<hash>.<ext> width=<px> height=<px> preview=ok|none
 #   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported|failed|unreadable
 #
 # The plugin decides whether Ctrl+C may be sent at all (only classes the owner opted
@@ -129,14 +129,16 @@ rd() {
 # image_dims FILE MIME: the declared width and height into img_w and img_h, or fail (closed).
 img_w=0
 img_h=0
+img_preview=none   # ok only for formats whose decode the header budget bounds: PNG, JPEG, static WebP
 image_dims() {
   local f=$1 mime=$2 pos=2 m len v n steps=0
   local -a J
-  img_w=0; img_h=0
+  img_w=0; img_h=0; img_preview=none
   case $mime in
     image/png)   # IHDR is the first chunk: type at 12-15, width 16-19, height 20-23 (big-endian)
       rd "$f" 12 12 || return 1
       (( R[0] == 73 && R[1] == 72 && R[2] == 68 && R[3] == 82 )) || return 1
+      img_preview=ok
       img_w=$(( (R[4] << 24) | (R[5] << 16) | (R[6] << 8) | R[7] ))
       img_h=$(( (R[8] << 24) | (R[9] << 16) | (R[10] << 8) | R[11] )) ;;
     image/gif)   # logical screen width and height, 16-bit little-endian at 6-9
@@ -145,21 +147,26 @@ image_dims() {
     image/webp)
       rd "$f" 12 4 || return 1
       if (( R[0] == 86 && R[1] == 80 && R[2] == 56 && R[3] == 88 )); then          # VP8X
+        rd "$f" 20 1 || return 1
+        (( R[0] & 2 )) || img_preview=ok                                       # animation flag set: no preview
         rd "$f" 24 6 || return 1
         img_w=$(( (R[0] | (R[1] << 8) | (R[2] << 16)) + 1 )); img_h=$(( (R[3] | (R[4] << 8) | (R[5] << 16)) + 1 ))
       elif (( R[0] == 86 && R[1] == 80 && R[2] == 56 && R[3] == 32 )); then        # VP8 (lossy)
         rd "$f" 23 7 || return 1
         (( R[0] == 157 && R[1] == 1 && R[2] == 42 )) || return 1
+        img_preview=ok
         img_w=$(( (R[3] | (R[4] << 8)) & 16383 )); img_h=$(( (R[5] | (R[6] << 8)) & 16383 ))
       elif (( R[0] == 86 && R[1] == 80 && R[2] == 56 && R[3] == 76 )); then        # VP8L (lossless)
         rd "$f" 20 5 || return 1
         (( R[0] == 47 )) || return 1
+        img_preview=ok
         v=$(( R[1] | (R[2] << 8) | (R[3] << 16) | (R[4] << 24) ))
         img_w=$(( (v & 16383) + 1 )); img_h=$(( ((v >> 14) & 16383) + 1 ))
       else return 1; fi ;;
     image/jpeg)  # the first 64 KiB read once, then walked in memory (at most 1000 marker steps)
       J=($(od -An -v -tu1 -N 65536 "$f" 2>/dev/null)); n=${#J[@]}
       (( n >= 4 && J[0] == 255 && J[1] == 216 )) || return 1
+      img_preview=ok
       pos=2
       while :; do
         (( ++steps > 1000 )) && return 1                                # a hostile run of fill bytes or ff 01
@@ -198,7 +205,7 @@ stage_image() {
   staged=$(mktemp "$dir/.grab.XXXXXX") || { staged=""; return 1; }
   cp -- "$src" "$staged" && mv -fT -- "$staged" "$dest" || return 1
   staged=""
-  echo "OMAPEGUI-GRAB kind=image src=$srcname mime=$mime name=$hash.$ext width=$img_w height=$img_h"
+  echo "OMAPEGUI-GRAB kind=image src=$srcname mime=$mime name=$hash.$ext width=$img_w height=$img_h preview=$img_preview"
   exit 0
 }
 

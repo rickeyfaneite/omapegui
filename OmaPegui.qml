@@ -2911,10 +2911,10 @@ Item {
           // The file is handed to the decoder only after the helper answered, and only when its
           // declared size passed the pixel budget; scaling happens at decode (bounded sourceSize).
           Image {
-            visible: !!root.pickItem && root.pickItem.kind === "image" && Grab.imageWithinBudget(root.pickItem)
+            visible: !!root.pickItem && root.pickItem.kind === "image" && Grab.imagePreviewable(root.pickItem)
             anchors.fill: parent
             anchors.margins: Style.space(4)
-            source: (root.pickItem && root.pickItem.kind === "image" && Grab.imageWithinBudget(root.pickItem)) ? Util.fileUrl(root.imagesDir + "/" + root.pickItem.name) : ""
+            source: (root.pickItem && root.pickItem.kind === "image" && Grab.imagePreviewable(root.pickItem)) ? Util.fileUrl(root.imagesDir + "/" + root.pickItem.name) : ""
             fillMode: Image.PreserveAspectFit
             sourceSize.width: 640
             sourceSize.height: 640
@@ -2923,9 +2923,9 @@ Item {
           }
 
           Text {
-            visible: !!root.pickItem && root.pickItem.kind === "image" && !Grab.imageWithinBudget(root.pickItem)
+            visible: !!root.pickItem && root.pickItem.kind === "image" && !Grab.imagePreviewable(root.pickItem)
             anchors.centerIn: parent
-            text: "No preview" + (Grab.imageInfo(root.pickItem) ? " (" + Grab.imageInfo(root.pickItem) + ")" : "")
+            text: Grab.previewPlaceholder(root.pickItem)
             color: root.textColor
             opacity: 0.7
             font.family: root.fontFamily

@@ -305,7 +305,7 @@ chk "copy refuses a bad address" 2 "$P/grab.sh" copy notanaddress
 png() { printf '\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x40\0\0\0\x40\x08\x02\0\0\0%s' "${1:-}"; }
 reset_wl; printf 'image/png\n' > "$W/types"; png PNGBYTES > "$W/clip.image_png"; echo x > "$W/events"; png PNGBYTES2 > "$W/after.image"
 out=$("$P/grab.sh" copy 0xAAAA); name=$(png PNGBYTES2 | sha256sum | cut -d' ' -f1).png
-[[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=image/png name=$name width=64 height=64" ]] && cmp -s <(png PNGBYTES2) "$S/images/$name" && ok "an image on the clipboard is saved under its hash" || { bad "image grab"; echo "$out"; }
+[[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=image/png name=$name width=64 height=64 preview=ok" ]] && cmp -s <(png PNGBYTES2) "$S/images/$name" && ok "an image on the clipboard is saved under its hash" || { bad "image grab"; echo "$out"; }
 [[ $(stat -c %a "$S/images/$name" 2>/dev/null || stat -f %Lp "$S/images/$name") == 600 ]] && ok "image file is private (0600)" || bad "image mode"
 reset_wl; printf 'image/png\n' > "$W/types"; { png; head -c 9437184 /dev/zero; } > "$W/clip.image_png"; echo x > "$W/events"; touch "$W/after.types"; printf 'image/png\n' > "$W/after.types"; cp "$W/clip.image_png" "$W/after.image"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge" ]] && ok "a 9 MiB image -> Too large" || { bad "image toolarge"; echo "$out"; }
@@ -414,7 +414,7 @@ n0=$(nimg); out=$("$P/grab.sh" copy 0xAAAA)
 # screenshot-style offer: image/png only
 setcopy 'image/png'; png SHOTPNG > "$W/after.image"
 out=$("$P/grab.sh" copy 0xAAAA); name=$(png SHOTPNG | sha256sum | cut -d' ' -f1).png
-[[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=image/png name=$name width=64 height=64" ]] && ok "screenshot offer (image/png only): saved" || { bad "screenshot offer"; echo "$out"; }
+[[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=image/png name=$name width=64 height=64 preview=ok" ]] && ok "screenshot offer (image/png only): saved" || { bad "screenshot offer"; echo "$out"; }
 # a payload that is not what the offer claims is refused
 setcopy 'image/png'; printf 'GIF89a-not-a-png' > "$W/clip.image_png"; printf 'GIF89a-not-a-png' > "$W/after.image"
 n0=$(nimg); out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" && $(nimg) == $n0 ]] && ok "image/png offer with GIF bytes: refused (changed), nothing staged" || { bad "magic mismatch"; echo "$out"; }
@@ -507,7 +507,7 @@ setclip $'text/plain\nx-kde-passwordManagerHint'; printf 'hunter2' > "$W/clip.te
 out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "clipboard: the hint in the listing -> sensitive" || { bad "clipboard hint"; echo "$out"; }
 n0=$(nimg)
 setclip 'image/png'; png CLIPPNG > "$W/clip.image_png"; name=$(png CLIPPNG | sha256sum | cut -d' ' -f1).png
-out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name width=64 height=64" ]] && ok "clipboard: an image-only offer with matching bytes is accepted" || { bad "clipboard image"; echo "$out"; }
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name width=64 height=64 preview=ok" ]] && ok "clipboard: an image-only offer with matching bytes is accepted" || { bad "clipboard image"; echo "$out"; }
 setclip $'text/html\nimage/png'; printf '<img>' > "$W/clip.text_html"; png CLIPPNG2 > "$W/clip.image_png"
 out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "clipboard: text/html plus image refused" || { bad "clipboard html+image"; echo "$out"; }
 setclip 'image/png'; printf 'GIF89a-not-a-png' > "$W/clip.image_png"
@@ -559,7 +559,8 @@ imgcase() {
   setclip "$mime"; cp "$f" "$W/clip.${mime//\//_}"; before=$(nimg)
   out=$("$P/grab.sh" clipboard); name=$(sha256sum < "$f" | cut -d' ' -f1).$ext
   case $want in
-    ok:*) [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=$mime name=$name width=${want#ok:}" ]] && ok "$label: accepted" || { bad "$label"; echo "$out"; } ;;
+    ok:*) local pv=" preview=ok"; [[ $mime == image/gif || $want == *"preview=none" ]] && pv=; [[ $mime == image/gif ]] && pv=" preview=none"
+          [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=$mime name=$name width=${want#ok:}$pv" ]] && ok "$label: accepted" || { bad "$label"; echo "$out"; } ;;
     pixels) [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge limit=pixels" && $(nimg) == $before ]] && ok "$label: over budget -> toolarge (pixel limit), nothing staged" || { bad "$label"; echo "$out"; } ;;
     closed) [[ $out == "OMAPEGUI-GRAB kind=none reason=unreadable" && $(nimg) == $before ]] && ok "$label: size unreadable -> refused, nothing staged" || { bad "$label"; echo "$out"; } ;;
   esac
@@ -609,7 +610,12 @@ imgcase "jpeg: DNL-style frame height 0" image/jpeg "$FX/a" closed
 { printf 'RIFF\x20\0\0\0WEBPVP8 \x14\0\0\0\x90\x01\0\x9d\x01\x2b'; le16 600; le16 400; printf 'tinybody'; } > "$FX/a"
 imgcase "webp lossy with a wrong start code" image/webp "$FX/a" closed
 { printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0'; le24 99; le24 99; printf 'ANIM tinybody'; } > "$FX/a"
-imgcase "webp VP8X with the animation flag set: the canvas (100x100) is used" image/webp "$FX/a" "ok:100 height=100"
+imgcase "webp VP8X with the animation flag set: the canvas (100x100) is used, no preview" image/webp "$FX/a" "ok:100 height=100 preview=none"
+# VP8X without the animation flag (alpha bit only) previews; the flag byte is at offset 20
+{ printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0'; le24 99; le24 99; printf 'tinybody'; } > "$FX/a"
+imgcase "webp VP8X without the animation flag" image/webp "$FX/a" "ok:100 height=100"
+{ printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0'; le24 99; le24 99; printf 'tinybody'; } > "$FX/a"
+imgcase "webp VP8X with only the animation bit set" image/webp "$FX/a" "ok:100 height=100 preview=none"
 # a hostile JPEG must be refused quickly (the old walk forked one od per step)
 now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 mk_png 0 100 > "$FX/base"; setclip image/png; cp "$FX/base" "$W/clip.image_png"; t0=$(now); "$P/grab.sh" clipboard >/dev/null; t1=$(now)
