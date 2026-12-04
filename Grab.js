@@ -276,7 +276,7 @@ function pickerItems(categories, query, colorOf) {
 // just copied, or whatever is on the clipboard right now (not a new copy).
 function sourceLabel(item) {
   if (!item) return ""
-  return item.src === "primary" ? "Selection" : item.src === "copied" ? "Copied" : "Clipboard"
+  return item.src === "primary" ? "Selection" : item.src === "copied" ? "Copied" : "Current clipboard"
 }
 
 // What to do after the PRIMARY helper answered: "use" (it has something), "show" (stop and

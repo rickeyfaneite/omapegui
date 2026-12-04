@@ -247,7 +247,8 @@ else
   }
   send_key down || none failed
   nap 0.05
-  send_key up || none failed
+  # An accepted key-down must not be left held: one retry of the key-up before giving up.
+  send_key up || send_key up || none failed
 
   # A new event is one whose handler started after the old ones.
   for _ in $(seq 1 20); do

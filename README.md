@@ -132,7 +132,7 @@ omarchy-shell io.github.rickeyfaneite.omapegui openSettings
 
 ## Copy to category
 
-Select something in any app, run the command, and a small picker lists your categories. It shows what will be saved (the first lines of the text, or the image) and where it came from: "Selection" for highlighted text, "Clipboard" for what is on the clipboard now, "Copied" for something an opted-in Ctrl+C just copied. Type to filter, move with the arrow keys, press Enter to choose, Esc to cancel (a click works too). The item is saved into the category as its own copy, with the same limits and checks as Save to category, and it is also left on the regular clipboard. The picker says "Saved to <category>" and closes. "New category…" at the end of the list creates one on the spot.
+Select something in any app, run the command, and a small picker lists your categories. It shows what will be saved (the first lines of the text, or the image) and where it came from: "Selection" for highlighted text, "Current clipboard" for what is on the clipboard now, "Copied" for something an opted-in Ctrl+C just copied. Type to filter, move with the arrow keys, press Enter to choose, Esc to cancel (a click works too). The item is saved into the category as its own copy, with the same limits and checks as Save to category, and it is also left on the regular clipboard. The picker says "Saved to <category>" and closes. "New category…" at the end of the list creates one on the spot.
 
 ```bash
 omarchy-shell io.github.rickeyfaneite.omapegui saveToCategory
@@ -147,10 +147,12 @@ o.bind("SUPER + CTRL + K", "OmaPegui: copy to category", "omarchy-shell io.githu
 Where the item comes from, in this order:
 
 1. The PRIMARY selection (highlighted text). It needs no keystroke, so it works in terminals and in any app that fills it. The picker labels it "Selection".
-2. If nothing is highlighted, what is on the clipboard right now. The picker labels it "Clipboard" so it is clear this is the current clipboard, not a new copy. Nothing is sent to any window.
+2. If nothing is highlighted, what is on the clipboard right now. The picker labels it "Current clipboard" because it can be an hours-old item, not a new copy. Nothing is sent to any window.
 3. Only if nothing is highlighted and the focused window's class is listed in the optional `ctrlCClasses` setting (see below), the plugin sends Ctrl+C to that exact window and uses the clipboard if it was replaced; the picker labels it "Copied". If the clipboard was not replaced, it says "Nothing new copied" and saves nothing. This is opt-in and off by default.
 
-"Nothing selected" appears only when the highlighted text and the clipboard are both empty. A sensitive highlighted selection stops everything: the clipboard is not read and no key is sent.
+"Nothing selected" appears when there is nothing copy to category can save: both are empty, the content is binary, the offer is one it cannot use (for example `text/html` alone), or the window moved. A highlighted selection that could not be read cleanly falls through to the current clipboard, labelled as such. A sensitive highlighted selection stops everything: the clipboard is not read and no key is sent.
+
+In apps that do not fill the highlighted-text selection (file managers, some editors), press Ctrl+C yourself first, then run copy to category. The old automatic Ctrl+C list is gone: Ctrl+C is now opt-in only, through `ctrlCClasses`.
 
 No keystroke is ever sent by default. The Ctrl+C path (3) works only for window classes you list in the `ctrlCClasses` array in OmaPegui's entry in `~/.config/omarchy/shell.json` (as `hyprctl activewindow` shows the class): up to 50 plain strings of at most 80 characters, anything else is ignored. Terminals never get it, even when listed (Ctrl+C would interrupt the running program), and neither do XWayland windows (Hyprland sends a targeted shortcut to the current XWayland client, not necessarily that window). The window is inspected when the command starts, must still have focus at the moment of sending, and receives both halves of the key by address; if focus moved, or either key fails to dispatch, nothing is used ("Could not copy from that window"). Be aware that a Wayland clipboard change cannot be tied to the keystroke: with this option on, an unrelated clipboard change within the short wait (another app, a clipboard sync tool) can be mistaken for the copy, so the picker preview is the confirmation. Leaving it off is recommended.
 

@@ -478,7 +478,7 @@ test("a finished save acts on its own item, and touches the picker or clipboard 
 test("the picker names the source, the nothing-to-save cases, and previews the first lines", () => {
   assert.strictEqual(G.sourceLabel({ src: "primary" }), "Selection")
   assert.strictEqual(G.sourceLabel({ src: "copied" }), "Copied")
-  assert.strictEqual(G.sourceLabel({ src: "clipboard" }), "Clipboard")
+  assert.strictEqual(G.sourceLabel({ src: "clipboard" }), "Current clipboard")
   assert.strictEqual(G.parseGrab("OMAPEGUI-GRAB kind=text src=copied\nx").src, "copied")
   assert.strictEqual(G.parseGrab("OMAPEGUI-GRAB kind=text src=clipboard\nx").src, "clipboard")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=failed")), "Could not copy from that window")

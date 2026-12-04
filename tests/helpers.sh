@@ -247,7 +247,8 @@ case $* in
       [[ ! -f $W/no-event ]] && echo x >> "$W/events"
       [[ -f $W/burst ]] && echo x >> "$W/events"
     fi
-    if [[ -f $W/fail.up ]]; then echo "error: dispatch failed"; else echo ok; fi ;;
+    if [[ -f $W/fail.up.once ]]; then rm -f "$W/fail.up.once"; echo "error: dispatch failed"
+    elif [[ -f $W/fail.up ]]; then echo "error: dispatch failed"; else echo ok; fi ;;
 esac
 exit 0
 S
@@ -536,9 +537,12 @@ out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=change
 echo "---- grab.sh copy: a failed key dispatch never uses an event"
 setcopy 'text/plain'; printf 'unrelated clipboard item' > "$W/after"; touch "$W/fail.down"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=failed" ]] && ok "key down fails -> failed, the unrelated event is not used" || { bad "down fails"; echo "$out"; }
-grep -q 'state = "up"' "$STUBLOG" && bad "key up was sent after a failed key down" || ok "key down failed: no key up sent"
+grep -q 'state = "up"' "$STUBLOG" && bad "key up was sent after a failed key down" || ok "key down failed: nothing is held, so no key up is needed or sent"
 setcopy 'text/plain'; printf 'unrelated clipboard item' > "$W/after"; touch "$W/fail.up"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=failed" ]] && ok "key up fails -> failed, the event is not used" || { bad "up fails"; echo "$out"; }
+[[ $(grep -c 'state = "up"' "$STUBLOG") == 2 ]] && ok "an accepted down and a failing up: the up is retried once, then failed" || bad "up attempts: $(grep -c 'state = "up"' "$STUBLOG")"
+setcopy 'text/plain'; printf 'real copy' > "$W/after"; touch "$W/fail.up.once"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nreal copy' && $(grep -c 'state = "up"' "$STUBLOG") == 2 ]] && ok "the first key up fails, the retry is accepted: the copy goes on" || { bad "up retry"; echo "$out"; }
 setcopy 'text/plain'; printf 'real copy' > "$W/after"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nreal copy' ]] && ok "both keys ok -> the copy is used, labelled src=copied" || { bad "both ok"; echo "$out"; }
 [[ $(leftover) == 0 ]] && ok "failed dispatches: nothing left behind" || bad "temp left (dispatch)"
