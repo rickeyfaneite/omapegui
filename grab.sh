@@ -3,15 +3,18 @@
 # answer on stdout with one header line, then (for text) the text itself.
 #
 #   grab.sh primary           the PRIMARY selection (highlighted text); no keystroke
-#   grab.sh copy <address>    fallback: send Ctrl+C to the window with this address,
-#                             and use the clipboard only if it was replaced
+#   grab.sh clipboard         what is on the clipboard right now; no keystroke
+#   grab.sh copy <address>    opt-in only: send Ctrl+C to the window with this address,
+#                             and use the clipboard only if it was replaced. A clipboard
+#                             event cannot be tied to the keystroke, so the plugin offers
+#                             this only for window classes the owner listed.
 #
-#   OMAPEGUI-GRAB kind=text src=primary|clipboard
-#   OMAPEGUI-GRAB kind=image src=clipboard mime=<type> name=<hash>.<ext>
-#   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported
+#   OMAPEGUI-GRAB kind=text src=primary|clipboard|copied
+#   OMAPEGUI-GRAB kind=image src=clipboard|copied mime=<type> name=<hash>.<ext>
+#   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported|failed
 #
-# The plugin decides whether Ctrl+C may be sent at all (an allowlist of native
-# Wayland window classes); this script only refuses to send it unless that same
+# The plugin decides whether Ctrl+C may be sent at all (only classes the owner opted
+# in); this script only refuses to send it unless that same
 # window still has focus at the moment of sending, and then sends both halves of
 # the key to that window by address. Every transfer is capped at its limit plus one
 # byte, so an oversized selection never lands in full in a temp file.
@@ -29,7 +32,8 @@
 #
 # Every read is bound to the offer that produced it. A wl-paste --watch handler gets the
 # data on its own stdin and CLIPBOARD_STATE describing that same offer (data, sensitive,
-# clear, nil); only "data" takes anything. PRIMARY runs the watcher with -p and takes the
+# clear, nil); only "data" takes anything. PRIMARY runs the watcher with -p (clipboard mode is
+# the same without -p) and takes the
 # FIRST event (the one wl-paste fires for the current selection when it starts); copy mode
 # takes the first event after Ctrl+C. There is never a separate listing-then-read for
 # PRIMARY. An image is accepted only when the event's own stdin is one: the offer has no
@@ -41,12 +45,13 @@ set -u
 umask 077
 mode=${1:-}
 addr=${2:-}
-case $mode in primary | copy) ;; *) exit 2 ;; esac
-[[ $mode == primary || $addr =~ ^0x[0-9a-fA-F]{1,16}$ ]] || exit 2
+case $mode in primary | clipboard | copy) ;; *) exit 2 ;; esac
+[[ $mode != copy || $addr =~ ^0x[0-9a-fA-F]{1,16}$ ]] || exit 2
+case $mode in primary) srcname=primary ;; clipboard) srcname=clipboard ;; *) srcname=copied ;; esac
 
 text_limit=1048576    # 1 MiB: the largest text clip the plugin saves
 image_limit=8388608   # 8 MiB
-if [[ $mode == primary ]]; then deadline=${OMAPEGUI_GRAB_DEADLINE:-5}; else deadline=${OMAPEGUI_GRAB_DEADLINE:-6}; fi
+if [[ $mode == copy ]]; then deadline=${OMAPEGUI_GRAB_DEADLINE:-6}; else deadline=${OMAPEGUI_GRAB_DEADLINE:-5}; fi
 runtime=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
 tmp=""
 aux=""
@@ -122,7 +127,7 @@ stage_image() {
   staged=$(mktemp "$dir/.grab.XXXXXX") || { staged=""; return 1; }
   cp -- "$src" "$staged" && mv -fT -- "$staged" "$dest" || return 1
   staged=""
-  echo "OMAPEGUI-GRAB kind=image src=clipboard mime=$mime name=$hash.$ext"
+  echo "OMAPEGUI-GRAB kind=image src=$srcname mime=$mime name=$hash.$ext"
   exit 0
 }
 
@@ -213,7 +218,7 @@ watcher=$!
 bg+=($watcher)
 
 n_started=0
-if [[ $mode == primary ]]; then
+if [[ $mode != copy ]]; then
   # The watcher fires once at start for the current selection: that first event is the answer.
   for _ in $(seq 1 20); do
     n_started=$(wc -l <"$ev/started" | tr -d ' ')
@@ -235,9 +240,14 @@ else
 
   # Immediately before sending: the same window must still have focus.
   focus_is_target || none changed
-  run_bg hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"down\", window = \"address:$addr\" })" >/dev/null 2>&1
+  # Both halves must report ok; on any failure no event is used (none failed).
+  send_key() {
+    capture_to "$aux" hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"$1\", window = \"address:$addr\" })" || return 1
+    [[ $(tr -d '[:space:]' <"$aux") == ok ]]
+  }
+  send_key down || none failed
   nap 0.05
-  run_bg hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"up\", window = \"address:$addr\" })" >/dev/null 2>&1
+  send_key up || none failed
 
   # A new event is one whose handler started after the old ones.
   for _ in $(seq 1 20); do
@@ -259,9 +269,9 @@ for _ in $(seq 1 60); do
   nap 0.05
 done
 [[ -n $st ]] || none changed
-# PRIMARY: a second event began, so this is no longer the selection that was asked about.
+# PRIMARY and clipboard: a second event began, so this is no longer the offer that was asked about.
 # Copy: another event began since this verdict's event.
-if [[ $mode == primary ]]; then
+if [[ $mode != copy ]]; then
   (( $(wc -l <"$ev/started") == 1 )) || none changed
 else
   [[ $(tail -n 1 "$ev/started") == "$id" ]] || none changed
@@ -280,7 +290,7 @@ if [[ $kind == text ]]; then
   (( size > text_limit )) && none toolarge
   (( size > 0 )) || none empty
   grep -q '[^[:space:]]' "$dat" || none empty
-  if [[ $mode == primary ]]; then echo "OMAPEGUI-GRAB kind=text src=primary"; else echo "OMAPEGUI-GRAB kind=text src=clipboard"; fi
+  echo "OMAPEGUI-GRAB kind=text src=$srcname"
   cat "$dat"
   exit 0
 fi

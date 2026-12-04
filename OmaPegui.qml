@@ -316,10 +316,14 @@ Item {
       var decision = Grab.decide(ok ? Grab.parseActiveWindow(text) : null, root.settings.ctrlCClasses)
       root.runCapture([root.grabScript, "primary"], 7000, function(ok1, out1) {
         var g = ok1 ? Grab.parseGrab(out1) : null
-        if (g && g.kind !== "none") { finish(g, ""); return }
         if (!g) { finish(null, "Could not read the selection"); return }
-        if (Grab.primaryStops(g, decision.ctrlC)) { finish(null, Grab.noneMessage(g)); return }
-        root.runCapture([root.grabScript, "copy", decision.address], 9000, function(ok2, out2) {
+        var step = Grab.nextStep(g, decision.ctrlC)
+        if (step === "use") { finish(g, ""); return }
+        if (step === "show") { finish(null, Grab.noneMessage(g)); return }
+        // Nothing highlighted. Only a window the owner opted in gets a synthetic Ctrl+C;
+        // otherwise the current clipboard is offered, labelled as such.
+        var mode = step === "ctrlc" ? ["copy", decision.address] : ["clipboard"]
+        root.runCapture([root.grabScript].concat(mode), 9000, function(ok2, out2) {
           var c = ok2 ? Grab.parseGrab(out2) : null
           if (!c) finish(null, "Could not read the selection")
           else if (c.kind === "none") finish(null, Grab.noneMessage(c))

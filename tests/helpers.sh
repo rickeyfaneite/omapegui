@@ -234,6 +234,9 @@ case $* in
     # the focused window: the first answer is the inspected one, later ones can differ
     if [[ -f $W/active.switch && $n -ge $(cat "$W/active.switch") ]]; then addr=0xBBBB; else addr=0xAAAA; fi
     printf '{\n    "address": "%s",\n    "class": "x",\n    "xwayland": false\n}\n' "$addr" ;;
+  *'state = "down"'*)
+    # a failed key-down still lets some unrelated clipboard event through (ClipSync, another app)
+    if [[ -f $W/fail.down ]]; then echo x >> "$W/events"; echo "error: no such window"; else echo ok; fi ;;
   *'state = "up"'*)
     # the target window receives Ctrl+C: its selection event, with new content if the test set some
     if [[ $* == *"address:0xAAAA"* ]]; then
@@ -243,7 +246,8 @@ case $* in
       [[ -f $W/after.state ]] && cp "$W/after.state" "$W/state"
       [[ ! -f $W/no-event ]] && echo x >> "$W/events"
       [[ -f $W/burst ]] && echo x >> "$W/events"
-    fi ;;
+    fi
+    if [[ -f $W/fail.up ]]; then echo "error: dispatch failed"; else echo ok; fi ;;
 esac
 exit 0
 S
@@ -277,14 +281,14 @@ mx=$(cat "$T/maxsize" 2>/dev/null || echo 0)
 
 # copy mode: Ctrl+C to the inspected window; the clipboard counts only if it was replaced
 reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old clip' > "$W/clip.text"; echo x > "$W/events"; printf 'new selection' > "$W/after"; printf 'text/plain\n' > "$W/after.types"
-out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nnew selection' ]] && ok "copy: the clipboard was replaced, so it is used" || { bad "copy changed"; echo "$out"; }
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nnew selection' ]] && ok "copy: the clipboard was replaced, so it is used" || { bad "copy changed"; echo "$out"; }
 grep -q 'mods = "CTRL", key = "C", state = "down", window = "address:0xAAAA"' $STUBLOG && grep -q 'state = "up", window = "address:0xAAAA"' $STUBLOG && ok "copy: both halves of Ctrl+C go to the inspected window by address" || { bad "ctrl-c keys"; cat $STUBLOG; }
 
 reset_wl; printf 'text/plain\n' > "$W/types"; printf 'same' > "$W/clip.text"; echo x > "$W/events"; touch "$W/no-event"; printf 'from primary' > "$W/primary"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=unchanged" ]] && ok "copy: clipboard not replaced -> Nothing new copied, PRIMARY is not used" || { bad "unchanged"; echo "$out"; }
 
 reset_wl; printf 'text/plain\n' > "$W/types"; printf 'same' > "$W/clip.text"; echo x > "$W/events"; printf 'same' > "$W/after"; printf 'text/plain\n' > "$W/after.types"; printf 'stale primary' > "$W/primary"
-out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nsame' ]] && ok "copy: an identical re-copy still counts as new (the offer was replaced)" || { bad "identical recopy"; echo "$out"; }
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nsame' ]] && ok "copy: an identical re-copy still counts as new (the offer was replaced)" || { bad "identical recopy"; echo "$out"; }
 
 # focus changed between inspection and dispatch: abort, no key sent
 reset_wl; printf 'text/plain\n' > "$W/types"; printf 'x' > "$W/clip.text"; echo x > "$W/events"; echo 1 > "$W/active.switch"
@@ -300,7 +304,7 @@ chk "copy refuses a bad address" 2 "$P/grab.sh" copy notanaddress
 png() { printf '\x89PNG\r\n\x1a\n%s' "${1:-}"; }
 reset_wl; printf 'image/png\n' > "$W/types"; png PNGBYTES > "$W/clip.image_png"; echo x > "$W/events"; png PNGBYTES2 > "$W/after.image"
 out=$("$P/grab.sh" copy 0xAAAA); name=$(png PNGBYTES2 | sha256sum | cut -d' ' -f1).png
-[[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" ]] && cmp -s <(png PNGBYTES2) "$S/images/$name" && ok "an image on the clipboard is saved under its hash" || { bad "image grab"; echo "$out"; }
+[[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=image/png name=$name" ]] && cmp -s <(png PNGBYTES2) "$S/images/$name" && ok "an image on the clipboard is saved under its hash" || { bad "image grab"; echo "$out"; }
 [[ $(stat -c %a "$S/images/$name" 2>/dev/null || stat -f %Lp "$S/images/$name") == 600 ]] && ok "image file is private (0600)" || bad "image mode"
 reset_wl; printf 'image/png\n' > "$W/types"; { png; head -c 9437184 /dev/zero; } > "$W/clip.image_png"; echo x > "$W/events"; touch "$W/after.types"; printf 'image/png\n' > "$W/after.types"; cp "$W/clip.image_png" "$W/after.image"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge" ]] && ok "a 9 MiB image -> Too large" || { bad "image toolarge"; echo "$out"; }
@@ -359,14 +363,14 @@ for st in clear nil; do
   out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "CLIPBOARD_STATE=$st -> no data taken" || { bad "state $st"; echo "$out"; }
 done
 reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'new' > "$W/after"; printf 'text/plain\n' > "$W/after.types"; printf 'data' > "$W/after.state"
-out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nnew' ]] && ok "CLIPBOARD_STATE=data -> the event's own data is used" || { bad "state data"; echo "$out"; }
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nnew' ]] && ok "CLIPBOARD_STATE=data -> the event's own data is used" || { bad "state data"; echo "$out"; }
 # the data is the event's, not a later read: the clipboard changing after the event cannot change what is returned
 reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'event data' > "$W/after"; printf 'text/plain\n' > "$W/after.types"
-out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nevent data' ]] && ok "copy: the text is what the event delivered" || { bad "event data"; echo "$out"; }
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nevent data' ]] && ok "copy: the text is what the event delivered" || { bad "event data"; echo "$out"; }
 [[ $(leftover) == 0 ]] && ok "copy: no temp file or event folder left" || bad "temp left (copy)"
 # an identical re-copy with an initial event present still counts as new
 reset_wl; printf 'text/plain\n' > "$W/types"; printf 'same' > "$W/clip.text"; echo x > "$W/events"; printf 'same' > "$W/after"; printf 'text/plain\n' > "$W/after.types"
-out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nsame' ]] && ok "copy: identical re-copy still counted with the new handler" || { bad "recopy"; echo "$out"; }
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nsame' ]] && ok "copy: identical re-copy still counted with the new handler" || { bad "recopy"; echo "$out"; }
 
 echo "---- grab.sh: deadlines and termination leave nothing behind"
 alive() { local p; for p in $(cat "$W/pids" 2>/dev/null); do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
@@ -409,13 +413,13 @@ n0=$(nimg); out=$("$P/grab.sh" copy 0xAAAA)
 # screenshot-style offer: image/png only
 setcopy 'image/png'; png SHOTPNG > "$W/after.image"
 out=$("$P/grab.sh" copy 0xAAAA); name=$(png SHOTPNG | sha256sum | cut -d' ' -f1).png
-[[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" ]] && ok "screenshot offer (image/png only): saved" || { bad "screenshot offer"; echo "$out"; }
+[[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=image/png name=$name" ]] && ok "screenshot offer (image/png only): saved" || { bad "screenshot offer"; echo "$out"; }
 # every allowed format with matching magic bytes is accepted
 for spec in "image/jpeg:jpg:$(printf '\xff\xd8\xff\xe0JFIF')" "image/gif:gif:GIF89a-data" "image/gif:gif:GIF87a-data" "image/webp:webp:RIFF1234WEBPVP8 "; do
   mime=${spec%%:*}; rest=${spec#*:}; ext=${rest%%:*}; body=${rest#*:}
   setcopy "$mime"; printf '%s' "$body" > "$W/clip.${mime//\//_}"
   out=$("$P/grab.sh" copy 0xAAAA); name=$(printf '%s' "$body" | sha256sum | cut -d' ' -f1).$ext
-  [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=$mime name=$name" ]] && ok "$mime with matching magic bytes ($body): saved" || { bad "$mime magic"; echo "$out"; }
+  [[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=$mime name=$name" ]] && ok "$mime with matching magic bytes ($body): saved" || { bad "$mime magic"; echo "$out"; }
 done
 # a payload that is not what the offer claims is refused
 setcopy 'image/png'; printf 'GIF89a-not-a-png' > "$W/clip.image_png"; printf 'GIF89a-not-a-png' > "$W/after.image"
@@ -429,16 +433,16 @@ setcopy $'application/x-foo\nimage/png'; png X > "$W/clip.image_png"; printf 'fo
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "first offered type not an image: refused" || { bad "first type"; echo "$out"; }
 # file manager: uri-list and plain text: text wins
 setcopy $'text/uri-list\ntext/plain\nx-special/gnome-copied-files'; printf 'file:///home/a/b.txt' > "$W/after"
-out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nfile:///home/a/b.txt' ]] && ok "file-manager offer: the text is used" || { bad "file manager offer"; echo "$out"; }
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nfile:///home/a/b.txt' ]] && ok "file-manager offer: the text is used" || { bad "file manager offer"; echo "$out"; }
 # text and an image together: text wins
 setcopy $'text/plain\nimage/png'; printf 'caption' > "$W/after"; printf 'PNGX' > "$W/after.image"
-out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\ncaption' ]] && ok "text next to an image: text wins as before" || { bad "text+image"; echo "$out"; }
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\ncaption' ]] && ok "text next to an image: text wins as before" || { bad "text+image"; echo "$out"; }
 # text/html alone is not an image and not plain text
 setcopy 'text/html'; printf '<b>x</b>' > "$W/clip.text_html"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "text/html alone: nothing to save" || { bad "html only"; echo "$out"; }
 # text-only offer
 setcopy 'text/plain'; printf 'just text' > "$W/after"
-out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\njust text' ]] && ok "text-only offer" || { bad "text only"; echo "$out"; }
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\njust text' ]] && ok "text-only offer" || { bad "text only"; echo "$out"; }
 # the event delivered text, but the selection listed afterwards is another one
 setcopy 'text/plain'; printf 'text of the event' > "$W/after"; printf 'application/x-foo\n' > "$W/types.h1"; printf 'application/x-foo\n' > "$W/types.h2"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "types changed to another selection between event and listing: the event's text is not used" || { bad "other selection"; echo "$out"; }
@@ -447,9 +451,9 @@ out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=sens
 
 # two handlers overlapping and finishing out of order: the verdict goes with its own data
 setcopy 'text/plain'; touch "$W/concurrent" "$W/burst"; printf 'first' > "$W/feed.1"; printf 'second' > "$W/feed.2"; echo 1 > "$W/delay.2"
-out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nsecond' ]] && ok "the newest event's verdict is paired with its own (slower) data" || { bad "out of order A"; echo "$out"; }
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nsecond' ]] && ok "the newest event's verdict is paired with its own (slower) data" || { bad "out of order A"; echo "$out"; }
 setcopy 'text/plain'; touch "$W/concurrent" "$W/burst"; printf 'first' > "$W/feed.1"; printf 'second' > "$W/feed.2"; echo 1 > "$W/delay.1"
-out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nsecond' ]] && ok "an older, slower handler never supplies the newest event's data" || { bad "out of order B"; echo "$out"; }
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nsecond' ]] && ok "an older, slower handler never supplies the newest event's data" || { bad "out of order B"; echo "$out"; }
 # a newer event begins while the verdict is being read: not about the current selection
 setcopy 'text/plain'; touch "$W/concurrent" "$W/burst"; printf 'first' > "$W/feed.1"; printf 'second' > "$W/feed.2"; echo 0.8 > "$W/delay.1"; echo 0.4 > "$W/launchdelay.2"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "more events started after the verdict's event -> changed" || { bad "newer event"; echo "$out"; }
@@ -463,7 +467,7 @@ for v in "wl-paste (wl-clipboard) 2.2.1" "wl-paste 2.0" "no version here" ""; do
 done
 for v in "wl-paste (wl-clipboard) 2.3.0" "wl-paste 2.10.1" "wl-paste 3.0.0"; do
   setcopy 'text/plain'; printf '%s\n' "$v" > "$W/version"; printf 'new' > "$W/after"
-  out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nnew' ]] && ok "version [$v] -> copy mode works" || { bad "version [$v]"; echo "$out"; }
+  out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nnew' ]] && ok "version [$v] -> copy mode works" || { bad "version [$v]"; echo "$out"; }
 done
 setcopy 'text/plain'; printf '%s\n' "wl-paste 2.2.1" > "$W/version"; printf 'highlighted' > "$W/primary"
 out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=unsupported" && $(reads) == 0 ]] && ok "PRIMARY on wl-clipboard 2.2.1 -> unsupported, nothing read" || { bad "primary on old version"; echo "$out"; }
@@ -471,7 +475,7 @@ out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=unsuppor
 # a slow transfer (about 2 s) is waited for, not reported as nothing new
 setcopy 'text/plain'; touch "$W/concurrent"; printf 'a slow selection' > "$W/feed.1"; echo 2 > "$W/delay.1"
 start=$(date +%s); out=$("$P/grab.sh" copy 0xAAAA); el=$(( $(date +%s) - start ))
-[[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\na slow selection' ]] && ok "a transfer of about 2 s still delivers (took $el s)" || { bad "slow transfer"; echo "$out"; }
+[[ $out == $'OMAPEGUI-GRAB kind=text src=copied\na slow selection' ]] && ok "a transfer of about 2 s still delivers (took $el s)" || { bad "slow transfer"; echo "$out"; }
 
 # TERM while a handler is running: no child, no folder
 setcopy 'text/plain'; : > "$W/pids"; touch "$W/concurrent"; printf 'x' > "$W/feed.1"; echo 10 > "$W/delay.1"
@@ -496,6 +500,48 @@ unset OMAPEGUI_GRAB_READ_TIMEOUT
 # binary payload labelled as text (an image event replaced by a text offer before the listing)
 setcopy 'text/plain'; printf 'bin\000ary' > "$W/after"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "copy: a NUL byte in a text payload -> changed" || { bad "binary as text"; echo "$out"; }
+
+echo "---- grab.sh clipboard: what is on the clipboard now, no keystroke"
+setclip() { reset_wl; printf '%s\n' "$1" > "$W/types"; echo x > "$W/events"; }   # the watcher's initial event is the current content
+setclip 'text/plain'; printf 'on the clipboard' > "$W/clip.text"
+out=$("$P/grab.sh" clipboard); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\non the clipboard' ]] && ok "clipboard: ordinary text, labelled src=clipboard" || { bad "clipboard text"; echo "$out"; }
+grep -q hyprctl "$STUBLOG" && bad "clipboard mode touched the compositor" || ok "clipboard: no keystroke, no focus check, window not even asked"
+[[ $(leftover) == 0 ]] && ok "clipboard: no temp file or folder left" || bad "temp left (clipboard)"
+setclip $'text/plain\nx-kde-passwordManagerHint'; printf 'hunter2' > "$W/clip.text"; printf 'sensitive' > "$W/state"
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "clipboard: CLIPBOARD_STATE=sensitive -> sensitive" || { bad "clipboard sensitive"; echo "$out"; }
+setclip $'text/plain\nx-kde-passwordManagerHint'; printf 'hunter2' > "$W/clip.text"
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "clipboard: the hint in the listing -> sensitive" || { bad "clipboard hint"; echo "$out"; }
+n0=$(nimg)
+setclip 'image/png'; png CLIPPNG > "$W/clip.image_png"; name=$(png CLIPPNG | sha256sum | cut -d' ' -f1).png
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" ]] && ok "clipboard: an image-only offer with matching bytes is accepted" || { bad "clipboard image"; echo "$out"; }
+setclip $'text/html\nimage/png'; printf '<img>' > "$W/clip.text_html"; png CLIPPNG2 > "$W/clip.image_png"
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "clipboard: text/html plus image refused" || { bad "clipboard html+image"; echo "$out"; }
+setclip 'image/png'; printf 'GIF89a-not-a-png' > "$W/clip.image_png"
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "clipboard: image offer with the wrong bytes refused" || { bad "clipboard magic"; echo "$out"; }
+setclip 'text/plain'; printf 'x' > "$W/clip.text"; printf 'nil' > "$W/state"
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "clipboard: empty clipboard (state nil) -> empty" || { bad "clipboard empty"; echo "$out"; }
+reset_wl; out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "clipboard: no event at all -> empty" || { bad "clipboard no event"; echo "$out"; }
+export OMAPEGUI_GRAB_READ_TIMEOUT=1
+setclip 'text/plain'; touch "$W/concurrent"; printf 'a long clipboard text whose owner stalls half way through' > "$W/feed.1"; touch "$W/stall.1"
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "clipboard: a stalled read -> changed, nothing truncated" || { bad "clipboard stall"; echo "$out"; }
+unset OMAPEGUI_GRAB_READ_TIMEOUT
+setclip 'text/plain'; printf 'bin\000ary' > "$W/clip.text"
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "clipboard: NUL bytes in text -> changed" || { bad "clipboard NUL"; echo "$out"; }
+setclip 'text/plain'; printf 'x' > "$W/clip.text"; printf 'wl-paste 2.2.1\n' > "$W/version"
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=unsupported" ]] && ok "clipboard: old wl-clipboard -> unsupported" || { bad "clipboard version"; echo "$out"; }
+setclip 'text/plain'; printf 'first' > "$W/clip.text"; printf 'second' > "$W/feed.2"; echo x >> "$W/events"; echo 0.5 > "$W/delay.1"; touch "$W/concurrent"
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "clipboard: a second event before the verdict -> changed" || { bad "clipboard second event"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "clipboard: nothing left behind after all of the above" || bad "temp left (clipboard cases)"
+
+echo "---- grab.sh copy: a failed key dispatch never uses an event"
+setcopy 'text/plain'; printf 'unrelated clipboard item' > "$W/after"; touch "$W/fail.down"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=failed" ]] && ok "key down fails -> failed, the unrelated event is not used" || { bad "down fails"; echo "$out"; }
+grep -q 'state = "up"' "$STUBLOG" && bad "key up was sent after a failed key down" || ok "key down failed: no key up sent"
+setcopy 'text/plain'; printf 'unrelated clipboard item' > "$W/after"; touch "$W/fail.up"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=failed" ]] && ok "key up fails -> failed, the event is not used" || { bad "up fails"; echo "$out"; }
+setcopy 'text/plain'; printf 'real copy' > "$W/after"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nreal copy' ]] && ok "both keys ok -> the copy is used, labelled src=copied" || { bad "both ok"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "failed dispatches: nothing left behind" || bad "temp left (dispatch)"
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"

@@ -1,23 +1,13 @@
 // The pure parts of "copy to category": which windows are terminals, how the
 // helper's answer is read, and what the picker lists.
 
-// Synthetic Ctrl+C is only ever sent to a window whose class is on an explicit list
-// of known GUI apps (plus any classes the owner adds with ctrlCClasses in settings).
-// Anything else, an unreadable window, or an empty class gets no keystroke at all.
-// Classes are compared exactly, ignoring case. No terminals are on the default list:
-// there Ctrl+C interrupts the running program.
-var defaultCtrlCClasses = [
-  "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "brave-browser", "brave",
-  "firefox", "org.mozilla.firefox", "librewolf", "vivaldi-stable", "microsoft-edge",
-  "claude", "com.anthropic.claude", "obsidian", "slack", "discord", "zoom",
-  "org.gnome.nautilus", "nautilus", "thunar", "org.kde.dolphin", "dolphin", "pcmanfm", "nemo", "org.gnome.nemo",
-  "code", "code-oss", "vscodium", "org.gnome.gedit", "gedit", "org.kde.kate", "kate", "sublime_text",
-  "org.gnome.texteditor", "typora", "libreoffice-writer", "libreoffice-calc", "libreoffice-impress", "soffice",
-  "org.gnome.evince", "evince", "org.kde.okular", "okular", "org.gnome.eog", "eog", "org.gnome.papers"
-]
+// Synthetic Ctrl+C is OFF by default: nothing is sent to any window unless the owner lists
+// the window's class in ctrlCClasses in settings (opt-in). A class is compared exactly,
+// ignoring case. Anything else, an unreadable window, or an empty class gets no keystroke
+// at all. Terminals are never sent one, listed or not (Ctrl+C interrupts the program there).
+var defaultCtrlCClasses = []
 
-// Window classes where Ctrl+C would interrupt the program. Kept for documentation and
-// tests; they are never on the Ctrl+C list unless the owner adds them on purpose.
+// Window classes where Ctrl+C would interrupt the program.
 var terminalClasses = [
   "alacritty", "kitty", "foot", "footclient", "ghostty", "wezterm",
   "com.mitchellh.ghostty", "org.wezfurlong.wezterm"
@@ -49,6 +39,7 @@ function ctrlCAllowed(cls, extra) {
   if (typeof cls !== "string") return false
   var c = cls.trim().toLowerCase()
   if (c === "" || c.length > 200) return false
+  if (isTerminal(c)) return false
   if (defaultCtrlCClasses.indexOf(c) >= 0) return true
   if (Array.isArray(extra)) {
     for (var i = 0; i < extra.length; i++) if (typeof extra[i] === "string" && extra[i].trim().toLowerCase() === c) return true
@@ -230,9 +221,9 @@ function resultActions(ok, item, gen, currentGen) {
 }
 
 // The helper (grab.sh) answers with one header line, then, for text, the text:
-//   OMAPEGUI-GRAB kind=text src=primary
-//   OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=<64 hex>.png
-//   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported
+//   OMAPEGUI-GRAB kind=text src=primary|clipboard|copied
+//   OMAPEGUI-GRAB kind=image src=clipboard|copied mime=image/png name=<64 hex>.png
+//   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported|failed
 // Returns { kind, src, mime, name, text } or null when it is not that shape.
 var imageNamePattern = /^[0-9a-f]{32,64}\.(png|jpg|webp|gif)$/
 var imageMimes = ["image/png", "image/jpeg", "image/webp", "image/gif"]
@@ -249,11 +240,11 @@ function parseGrab(output) {
     var eq = parts[i].indexOf("=")
     if (eq > 0) fields[parts[i].substring(0, eq)] = parts[i].substring(eq + 1)
   }
-  var src = fields.src === "primary" ? "primary" : "clipboard"
+  var src = fields.src === "primary" ? "primary" : fields.src === "copied" ? "copied" : "clipboard"
   var none = function(reason) { return { kind: "none", src: src, mime: "", name: "", text: "", reason: reason } }
   if (fields.kind === "none") {
     var r = fields.reason
-    return none(r === "unchanged" || r === "toolarge" || r === "changed" || r === "sensitive" || r === "unsupported" ? r : "empty")
+    return none(r === "unchanged" || r === "toolarge" || r === "changed" || r === "sensitive" || r === "unsupported" || r === "failed" ? r : "empty")
   }
   if (fields.kind === "text") {
     if (body.trim() === "") return none("empty")
@@ -281,16 +272,22 @@ function pickerItems(categories, query, colorOf) {
   return items
 }
 
-// Where an item came from, for the picker: the highlighted text, or what the app copied.
+// Where an item came from, for the picker: the highlighted text, what an opted-in Ctrl+C
+// just copied, or whatever is on the clipboard right now (not a new copy).
 function sourceLabel(item) {
   if (!item) return ""
-  return item.src === "primary" ? "Selection" : "Copied"
+  return item.src === "primary" ? "Selection" : item.src === "copied" ? "Copied" : "Clipboard"
 }
 
-// After the PRIMARY helper answered with nothing to save: stop here (show the message), or
-// fall back to the Ctrl+C copy attempt? Too large, sensitive and unsupported answers never fall back.
-function primaryStops(g, ctrlCAllowed) {
-  return g.reason === "toolarge" || g.reason === "sensitive" || g.reason === "unsupported" || !ctrlCAllowed
+// What to do after the PRIMARY helper answered: "use" (it has something), "show" (stop and
+// show the message), "ctrlc" (the focused window is opted in: try the Ctrl+C copy), or
+// "clipboard" (read what is on the clipboard now). Sensitive, too large and unsupported
+// answers stop everything: no fall through to the clipboard or to a keystroke.
+function nextStep(g, ctrlCAllowed) {
+  if (!g) return "show"
+  if (g.kind !== "none") return "use"
+  if (g.reason === "toolarge" || g.reason === "sensitive" || g.reason === "unsupported" || g.reason === "failed") return "show"
+  return ctrlCAllowed ? "ctrlc" : "clipboard"
 }
 
 // The message for a helper answer that has nothing to save.
@@ -300,6 +297,7 @@ function noneMessage(g) {
   if (g.reason === "toolarge") return "Too large (1 MiB max)"
   if (g.reason === "sensitive") return "Sensitive content skipped"
   if (g.reason === "unsupported") return "Needs wl-clipboard 2.3 or newer"
+  if (g.reason === "failed") return "Could not copy from that window"
   return "Nothing selected"
 }
 
@@ -323,7 +321,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, primaryStops: primaryStops,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

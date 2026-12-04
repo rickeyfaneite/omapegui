@@ -383,8 +383,14 @@ test("About: the parent owns the link cursor, and the Marketplace link is the pl
   assert.ok(about.includes('sub: "plugins.omarchy.org"') && about.includes("\\u{f0a66}"))
 })
 
-test("Ctrl+C fails closed: only allowlisted classes, never terminals, unknown or empty classes", () => {
-  for (const c of ["chromium", "Chromium", "firefox", "Claude", "org.gnome.Nautilus", "code", "okular"]) assert.strictEqual(G.ctrlCAllowed(c, []), true, c)
+test("Ctrl+C is off by default: no class is allowed unless the owner lists it, terminals never", () => {
+  assert.deepStrictEqual(G.defaultCtrlCClasses, [])
+  for (const c of ["chromium", "Chromium", "firefox", "Claude", "org.gnome.Nautilus", "code", "okular"]) {
+    assert.strictEqual(G.ctrlCAllowed(c, []), false, c)
+    assert.strictEqual(G.ctrlCAllowed(c, undefined), false, c)
+    assert.strictEqual(G.ctrlCAllowed(c, [c.toLowerCase()]), true, c)
+  }
+  for (const t of G.terminalClasses) assert.strictEqual(G.ctrlCAllowed(t, [t]), false, "terminal " + t)
   for (const c of ["foot", "Alacritty", "kitty", "ghostty", "wezterm", "workterm", "clipstrip.qa", "", "   ", "x".repeat(300), undefined, null, 5, {}, []])
     assert.strictEqual(G.ctrlCAllowed(c, []), false, String(c))
   for (const t of G.terminalClasses) assert.strictEqual(G.defaultCtrlCClasses.indexOf(t), -1, t)
@@ -410,7 +416,8 @@ test("the active window answer is read strictly, and a bad one means no Ctrl+C",
   assert.strictEqual(G.decide(G.parseActiveWindow("garbage"), ["x"]).ctrlC, false)
   assert.strictEqual(G.decide(G.parseActiveWindow('{"address":"0xab","xwayland":false}'), ["x"]).ctrlC, false)
   assert.strictEqual(G.decide(win("foot", false), []).ctrlC, false)
-  assert.deepStrictEqual(G.decide(win("chromium", false), []), { ctrlC: true, address: "0xab" })
+  assert.deepStrictEqual(G.decide(win("chromium", false), []), { ctrlC: false, address: "0xab" })
+  assert.deepStrictEqual(G.decide(win("chromium", false), ["chromium"]), { ctrlC: true, address: "0xab" })
   assert.deepStrictEqual(G.decide(win("workterm", false), ["workterm"]), { ctrlC: true, address: "0xab" })
 })
 
@@ -421,7 +428,7 @@ test("XWayland windows never get the synthetic Ctrl+C: a missing or non-boolean 
     assert.strictEqual(G.decide(win(x), ["chromium"]).ctrlC, false, String(x))
   }
   assert.strictEqual(win("false").xwayland, false)
-  assert.strictEqual(G.decide(win("false"), []).ctrlC, true)
+  assert.strictEqual(G.decide(win("false"), ["chromium"]).ctrlC, true)
   // an allowlisted class added by the owner does not override it
   assert.strictEqual(G.decide(G.parseActiveWindow('{"address":"0xab","class":"workterm","xwayland":true}'), ["workterm"]).ctrlC, false)
 })
@@ -470,14 +477,29 @@ test("a finished save acts on its own item, and touches the picker or clipboard 
 
 test("the picker names the source, the nothing-to-save cases, and previews the first lines", () => {
   assert.strictEqual(G.sourceLabel({ src: "primary" }), "Selection")
-  assert.strictEqual(G.sourceLabel({ src: "clipboard" }), "Copied")
+  assert.strictEqual(G.sourceLabel({ src: "copied" }), "Copied")
+  assert.strictEqual(G.sourceLabel({ src: "clipboard" }), "Clipboard")
+  assert.strictEqual(G.parseGrab("OMAPEGUI-GRAB kind=text src=copied\nx").src, "copied")
+  assert.strictEqual(G.parseGrab("OMAPEGUI-GRAB kind=text src=clipboard\nx").src, "clipboard")
+  assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=failed")), "Could not copy from that window")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=unchanged")), "Nothing new copied")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=toolarge")), "Too large (1 MiB max)")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=sensitive")), "Sensitive content skipped")
   assert.strictEqual(G.parseGrab("OMAPEGUI-GRAB kind=none reason=sensitive").reason, "sensitive")
-  for (const r of ["toolarge", "sensitive", "unsupported"]) assert.strictEqual(G.primaryStops({ reason: r }, true), true)
-  assert.strictEqual(G.primaryStops({ reason: "empty" }, true), false)
-  assert.strictEqual(G.primaryStops({ reason: "empty" }, false), true)
+  const none = (r) => ({ kind: "none", reason: r })
+  // PRIMARY has something: use it. Sensitive, too large, unsupported, failed: stop, no fall through.
+  assert.strictEqual(G.nextStep({ kind: "text" }, true), "use")
+  for (const r of ["sensitive", "toolarge", "unsupported", "failed"]) for (const c of [true, false]) assert.strictEqual(G.nextStep(none(r), c), "show", r)
+  // PRIMARY empty: the opted-in window gets Ctrl+C, everything else reads the current clipboard.
+  for (const r of ["empty", "changed", "unchanged"]) {
+    assert.strictEqual(G.nextStep(none(r), true), "ctrlc", r)
+    assert.strictEqual(G.nextStep(none(r), false), "clipboard", r)
+  }
+  assert.strictEqual(G.nextStep(null, true), "show")
+  // the default flow: no opt-in anywhere means the clipboard step, never a keystroke
+  const win = G.parseActiveWindow('{"address":"0xab","class":"chromium","xwayland":false}')
+  assert.strictEqual(G.nextStep(none("empty"), G.decide(win, []).ctrlC), "clipboard")
+  assert.strictEqual(G.nextStep(none("empty"), G.decide(win, ["chromium"]).ctrlC), "ctrlc")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=unsupported")), "Needs wl-clipboard 2.3 or newer")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=empty")), "Nothing selected")
   assert.strictEqual(G.noneMessage(G.parseGrab("OMAPEGUI-GRAB kind=none reason=changed")), "Nothing selected")
