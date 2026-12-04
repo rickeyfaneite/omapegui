@@ -545,6 +545,32 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.deepStrictEqual(Object.keys(pp).sort(), ["/a.png", "/b.webp"])
   assert.deepStrictEqual(pp["/b.webp"], { bytes: 1234, mtime: 1700000000000, width: 100, height: 100, desc: WEBP, head: VP8L })
   assert.strictEqual(G.parseProbe(undefined) && Object.keys(G.parseProbe(undefined)).length, 0)
+  // real libmagic wording: lossless prints NO dimensions, so they come from the VP8L header bytes
+  const REAL_LOSSLESS = "RIFF (little-endian) data, WebP image, lossless"
+  const REAL_LOSSY = "RIFF (little-endian) data, WebP image, VP8 encoding, 1x1, Scaling: [none]x[none], YUV color, decoders should clamp"
+  const REAL_ANIM = "RIFF (little-endian) data, WebP image, animated, 64x64"
+  const vp8l = (w, h) => { const v = (w - 1) + (h - 1) * 16384; return ["86 80 56 76 16 0 0 0 47", v % 256, Math.floor(v / 256) % 256, Math.floor(v / 65536) % 256, Math.floor(v / 16777216) % 256, "0 0 0 0 0 0"].join(" ") }
+  const one = (desc, head) => G.parseProbe(line("/x.webp", desc, head))["/x.webp"]
+  for (const [w, h] of [[1, 1], [16384, 1], [1, 16384], [16384, 16384], [640, 480], [1000, 3]]) {
+    const e = one(REAL_LOSSLESS, vp8l(w, h))
+    assert.deepStrictEqual([e.width, e.height], [w, h], w + "x" + h)
+    assert.strictEqual(G.cardPreviewable(e.desc, e.head), true)
+  }
+  assert.deepStrictEqual(G.webpDims("86 80 56 76 16 0 0 0 47 255 255 255 15"), { width: 16384, height: 16384 })
+  assert.strictEqual(one(REAL_LOSSLESS, "86 80 56 76 16 0 0 0 47 255 63"), undefined)              // truncated: no dimensions, no preview
+  assert.strictEqual(one(REAL_LOSSLESS, "86 80 56 76 16 0 0 0"), undefined)
+  assert.strictEqual(one(REAL_LOSSLESS, "86 80 56 76 16 0 0 0 46 0 0 0 0"), undefined)             // signature byte is not 0x2f
+  assert.strictEqual(one(REAL_LOSSLESS, ""), undefined)                                            // od missing
+  assert.strictEqual(one(REAL_LOSSLESS, "junk"), undefined)
+  assert.strictEqual(one(REAL_LOSSLESS, "86 80 56 76 16 0 0 0 47 0 0 0 999"), undefined)
+  // VP8X with no dimensions from file: the canvas comes from bytes 24-29 (needs 18 head bytes)
+  const vp8x = (w, h, flags) => ["86 80 56 88 10 0 0 0", flags, 0, 0, 0, (w - 1) % 256, Math.floor((w - 1) / 256) % 256, Math.floor((w - 1) / 65536), (h - 1) % 256, Math.floor((h - 1) / 256) % 256, Math.floor((h - 1) / 65536)].join(" ")
+  let e = one("RIFF (little-endian) data, WebP image, with alpha", vp8x(300, 200, 16))
+  assert.deepStrictEqual([e.width, e.height, G.cardPreviewable(e.desc, e.head)], [300, 200, true])
+  assert.strictEqual(one("RIFF (little-endian) data, WebP image, with alpha", vp8x(300, 200, 16).split(" ").slice(0, 17).join(" ")), undefined)   // 17 bytes: too short
+  e = one(REAL_ANIM, vp8x(64, 64, 18)); assert.deepStrictEqual([e.width, e.height, G.cardPreviewable(e.desc, e.head)], [64, 64, false])   // dims from file, animated stays no preview
+  e = one(REAL_LOSSY, "86 80 56 32 20 0 0 0 144 1 0 157 1 42 1 0 1 0 0"); assert.deepStrictEqual([e.width, e.height, G.cardPreviewable(e.desc, e.head)], [1, 1, true])
+  assert.strictEqual(G.cardKind ? G.cardKind(REAL_LOSSLESS) : "webp", "webp")
   assert.strictEqual(G.previewPlaceholder(imgm("image/gif", " width=800 height=600 preview=none")), "No preview (GIF, 800 x 600)")
   assert.strictEqual(G.previewPlaceholder(imgm("image/webp", " preview=none")), "No preview (WebP)")
   assert.strictEqual(G.previewPlaceholder({ kind: "text" }), "")

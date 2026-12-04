@@ -651,7 +651,17 @@ case $h in
   89504e47*) echo "PNG image data, 64 x 64, 8-bit/color RGBA, non-interlaced" ;;
   ffd8ff*) echo "JPEG image data, JFIF standard 1.01, 64 x 64" ;;
   47494638*) echo "GIF image data, version 89a, 64 x 64" ;;
-  52494646????????57454250*) echo "RIFF (little-endian) data, Web/P image, 64 x 64" ;;
+  52494646????????57454250*)
+    # real libmagic wording for WebP: lossless prints NO dimensions
+    c=$(od -An -tx1 -j12 -N4 -- "$f" | tr -d ' \n'); fl=$(od -An -tu1 -j20 -N1 -- "$f" | tr -d ' \n')
+    case $c in
+      5650384c) echo "RIFF (little-endian) data, WebP image, lossless" ;;
+      56503820) echo "RIFF (little-endian) data, WebP image, VP8 encoding, 64x64, Scaling: [none]x[none], YUV color, decoders should clamp" ;;
+      56503858) if (( fl & 2 )); then echo "RIFF (little-endian) data, WebP image, animated, 64x64"
+                elif [[ $f == *nodims* ]]; then echo "RIFF (little-endian) data, WebP image, with alpha"
+                else echo "RIFF (little-endian) data, WebP image, with alpha, 64x64"; fi ;;
+      *) echo "RIFF (little-endian) data, WebP image" ;;
+    esac ;;
   *) echo "data" ;;
 esac
 S
@@ -662,27 +672,36 @@ mk_webp_lossy 64 64 > "$PF/lossy.webp"; mk_webp_lossless 64 64 > "$PF/lossless.w
 { printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0'; le24 63; le24 63; printf 'tinybody'; } > "$PF/vp8x-anim.webp"
 { printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0'; le24 63; le24 63; printf 'tinybody'; } > "$PF/vp8x-static.webp"
 printf 'RIFF\x07\0\0\0WEBPVP8' > "$PF/webp15.webp"
+mk_webp_lossless 16384 1 > "$PF/lossless-edge.webp"
+printf 'RIFF\x20\0\0\0WEBPVP8L\x10\0\0\0\x2f\xff\x3f' > "$PF/lossless-short.webp"
+{ printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0'; le24 63; le24 63; printf 'tinybody'; } > "$PF/vp8x-nodims.webp"
 ( cd "$SRC" && node -e 'process.stdout.write(require("./Grab.js").probeScript)' ) > "$T/probe.sh"
 ln -s "$PF/png.png" "$PF/link.png"
-out=$(cd "$PF" && PATH="$PB:$PATH" sh -c "$(cat "$T/probe.sh")" probe "$PF/png.png" "$PF/jpeg.jpg" "$PF/gif.gif" "$PF/gif-named.png" "$PF/lossy.webp" "$PF/lossless.webp" "$PF/vp8x-anim.webp" "$PF/vp8x-static.webp" "$PF/webp15.webp" "$PF/link.png" "$PF/missing.png")
+out=$(cd "$PF" && PATH="$PB:$PATH" sh -c "$(cat "$T/probe.sh")" probe "$PF/png.png" "$PF/jpeg.jpg" "$PF/gif.gif" "$PF/gif-named.png" "$PF/lossy.webp" "$PF/lossless.webp" "$PF/vp8x-anim.webp" "$PF/vp8x-static.webp" "$PF/webp15.webp" "$PF/lossless-edge.webp" "$PF/lossless-short.webp" "$PF/vp8x-nodims.webp" "$PF/link.png" "$PF/missing.png")
 printf '%s' "$out" > "$T/probe.out"
 verdicts=$(cd "$SRC" && PF="$PF" node -e '
 const G = require("./Grab.js"), fs = require("fs")
 const m = G.parseProbe(fs.readFileSync(process.argv[1], "utf8"))
-const names = ["png.png","jpeg.jpg","gif.gif","gif-named.png","lossy.webp","lossless.webp","vp8x-anim.webp","vp8x-static.webp","webp15.webp","link.png","missing.png"]
+const names = ["png.png","jpeg.jpg","gif.gif","gif-named.png","lossy.webp","lossless.webp","vp8x-anim.webp","vp8x-static.webp","webp15.webp","lossless-edge.webp","lossless-short.webp","vp8x-nodims.webp","link.png","missing.png"]
 for (const n of names) { const e = m[process.env.PF + "/" + n]; console.log(n + "=" + (!e ? "failed" : G.cardPreviewable(e.desc, e.head) ? "ok" : "none")) }
 ' "$T/probe.out" | tr '\n' ' ')
-want="png.png=ok jpeg.jpg=ok gif.gif=none gif-named.png=none lossy.webp=ok lossless.webp=ok vp8x-anim.webp=none vp8x-static.webp=ok webp15.webp=none link.png=failed missing.png=failed "
-[[ $verdicts == "$want" ]] && ok "the real probe + parser: PNG, JPEG, lossy, lossless and static VP8X preview; GIF (also named .png), animated VP8X and a 15-byte WebP do not; a symlink and a missing file fail" || { bad "probe verdicts"; echo "got:  $verdicts"; echo "want: $want"; cat -A "$T/probe.out" | head -12; }
+want="png.png=ok jpeg.jpg=ok gif.gif=none gif-named.png=none lossy.webp=ok lossless.webp=ok vp8x-anim.webp=none vp8x-static.webp=ok webp15.webp=failed lossless-edge.webp=ok lossless-short.webp=failed vp8x-nodims.webp=ok link.png=failed missing.png=failed "
+[[ $verdicts == "$want" ]] && ok "the real probe + parser on real libmagic wording: PNG, JPEG, lossy, lossless (dimensions from the VP8L header) and static VP8X preview; GIF (also named .png) and animated VP8X do not; a 15-byte WebP, a truncated lossless, a symlink and a missing file fail closed" || { bad "probe verdicts"; echo "got:  $verdicts"; echo "want: $want"; cat -A "$T/probe.out" | head -12; }
+dims=$(cd "$SRC" && PF="$PF" node -e '
+const G = require("./Grab.js"), fs = require("fs")
+const m = G.parseProbe(fs.readFileSync(process.argv[1], "utf8"))
+for (const n of ["lossless.webp","lossless-edge.webp","vp8x-nodims.webp","lossy.webp"]) { const e = m[process.env.PF + "/" + n]; console.log(n + "=" + (e ? e.width + "x" + e.height : "none")) }
+' "$T/probe.out" | tr '\n' ' ')
+[[ $dims == "lossless.webp=64x64 lossless-edge.webp=16384x1 vp8x-nodims.webp=64x64 lossy.webp=64x64 " ]] && ok "dimensions: lossless from the VP8L header (64x64 and the 14-bit edge 16384x1), VP8X without file's help from the canvas bytes, lossy from file" || { bad "probe dims"; echo "$dims"; }
 # every line has the five fields in the order the parser reads: path, size, mtime, head bytes, description
-awk -F'\t' 'NF >= 5 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9 ]*$/ { n++ } END { exit (n == 9 ? 0 : 1) }' "$T/probe.out" && ok "nine probe lines carry path, size, mtime, head bytes and description in order" || { bad "probe field order"; cat -A "$T/probe.out" | head; }
+awk -F'\t' 'NF >= 5 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9 ]*$/ { n++ } END { exit (n == 12 ? 0 : 1) }' "$T/probe.out" && ok "twelve probe lines carry path, size, mtime, head bytes and description in order" || { bad "probe field order"; cat -A "$T/probe.out" | head; }
 # without od the head field is empty: the line keeps its shape and a WebP then has no preview
 out2=$(cd "$PF" && PATH="$PB:$PATH" sh -c "$(cat "$T/probe.sh" | sed 's/od -An/odmissing -An/')" probe "$PF/lossless.webp" "$PF/png.png")
 verdicts2=$(cd "$SRC" && PF="$PF" node -e '
 const G = require("./Grab.js"); const m = G.parseProbe(process.argv[1])
 for (const n of ["lossless.webp","png.png"]) { const e = m[process.env.PF + "/" + n]; console.log(n + "=" + (!e ? "failed" : G.cardPreviewable(e.desc, e.head) ? "ok" : "none")) }
 ' "$out2" | tr '\n' ' ')
-[[ $verdicts2 == "lossless.webp=none png.png=ok " ]] && ok "no od: a WebP gets no preview (fail closed), a PNG still previews" || { bad "no-od probe"; echo "$verdicts2"; }
+[[ $verdicts2 == "lossless.webp=failed png.png=ok " ]] && ok "no od: a lossless WebP has no size and no preview (fail closed), a PNG still previews" || { bad "no-od probe"; echo "$verdicts2"; }
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"

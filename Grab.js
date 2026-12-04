@@ -319,7 +319,7 @@ function previewPlaceholder(item) {
   return "No preview" + (parts.length ? " (" + parts.join(", ") + ")" : "")
 }
 // Cards (History and saved clips) are decided from what `file -b` says about the content, plus
-// the nine bytes at offsets 12-20 of the file (decimal, space separated): for a WebP, bytes 12-15
+// the bytes at offsets 12-30 of the file (decimal, space separated): for a WebP, bytes 12-15
 // name the first chunk and byte 20 is the VP8X flags byte ONLY when that chunk is "VP8X" (bit 0x02 is
 // animation). A VP8 or VP8L WebP is always static (their byte 20 is not a flag). Only PNG, JPEG and a
 // static WebP are previewed; anything else, an empty description, or a WebP whose bytes could not be
@@ -356,6 +356,25 @@ function webpMotion(headBytes) {
   }
   return "unknown"
 }
+// The canvas of a WebP from the head bytes (offsets 12-30), for when `file` prints no dimensions
+// (it does not for lossless). VP8L: byte 20 is 0x2f, then a 32-bit little-endian value whose low 14
+// bits are width-1 and the next 14 are height-1. VP8X: 24-bit little-endian width-1 at offsets 24-26 and
+// height-1 at 27-29. Anything short or unparsable gives null (no dimensions, no preview).
+function webpDims(headBytes) {
+  var b = parseHeadBytes(headBytes)
+  if (b.length < 4) return null
+  var tag = String.fromCharCode(b[0], b[1], b[2], b[3])
+  if (tag === "VP8L") {
+    if (b.length < 13 || b[8] !== 0x2f) return null
+    var v = b[9] + b[10] * 256 + b[11] * 65536 + b[12] * 16777216
+    return { width: (v % 16384) + 1, height: (Math.floor(v / 16384) % 16384) + 1 }
+  }
+  if (tag === "VP8X") {
+    if (b.length < 18) return null
+    return { width: 1 + b[12] + b[13] * 256 + b[14] * 65536, height: 1 + b[15] + b[16] * 256 + b[17] * 65536 }
+  }
+  return null
+}
 function cardPreviewable(desc, headBytes) {
   var k = cardKind(desc)
   if (k === "png" || k === "jpeg") return true
@@ -369,11 +388,11 @@ function cardNoPreviewNote(desc, headBytes) {
   return "No preview"
 }
 
-// The probe the panel runs over the images it shows (one line each): path, size, mtime, the nine
-// head bytes, then what `file` says. Kept here so the tests can run the very same script.
+// The probe the panel runs over the images it shows (one line each): path, size, mtime, the nineteen
+// head bytes (offsets 12-30), then what `file` says. Kept here so the tests can run the very same script.
 var probeScript = "t=$(printf '\\t'); for f in \"$@\"; do printf '%s\\t' \"$f\"; if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then " +
   "stat -c \"%s$t%Y$t\" -- \"$f\" 2>/dev/null | tr -d '\\n'; " +
-  "od -An -tu1 -j12 -N9 -- \"$f\" 2>/dev/null | tr -s ' \\n' ' ' | sed 's/^ //; s/ $//'; printf '%s' \"$t\"; " +
+  "od -An -tu1 -j12 -N19 -- \"$f\" 2>/dev/null | tr -s ' \\n' ' ' | sed 's/^ //; s/ $//'; printf '%s' \"$t\"; " +
   "file -b -- \"$f\" 2>/dev/null | head -1; else echo; fi; done"
 
 // The probe's output as { path: { bytes, mtime (ms), width, height, desc, head } }. A line that is
@@ -384,9 +403,15 @@ function parseProbe(text) {
   for (var i = 0; i < lines.length; i++) {
     var f = lines[i].split("\t")
     if (f.length < 5) continue
-    var dims = f[4].match(/(\d+)\s*x\s*(\d+)/)
-    if (!dims) continue
-    out[f[0]] = { bytes: Number(f[1]) || 0, mtime: (Number(f[2]) || 0) * 1000, width: Number(dims[1]), height: Number(dims[2]), desc: f[4], head: f[3] }
+    var dims = f[4].match(/(\d+)\s*x\s*(\d+)/), w = 0, h = 0
+    if (dims) { w = Number(dims[1]); h = Number(dims[2]) }
+    else if (cardKind(f[4]) === "webp") {
+      // libmagic prints no size for lossless WebP: take it from the header bytes (fail closed if short)
+      var wd = webpDims(f[3])
+      if (wd) { w = wd.width; h = wd.height }
+    }
+    if (!w || !h) continue
+    out[f[0]] = { bytes: Number(f[1]) || 0, mtime: (Number(f[2]) || 0) * 1000, width: w, height: h, desc: f[4], head: f[3] }
   }
   return out
 }
@@ -428,7 +453,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, parseProbe: parseProbe, probeScript: probeScript, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, webpDims: webpDims, parseProbe: parseProbe, probeScript: probeScript, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }
