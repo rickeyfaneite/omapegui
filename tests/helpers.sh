@@ -616,6 +616,10 @@ imgcase "webp VP8X with the animation flag set: the canvas (100x100) is used, no
 imgcase "webp VP8X without the animation flag" image/webp "$FX/a" "ok:100 height=100"
 { printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0'; le24 99; le24 99; printf 'tinybody'; } > "$FX/a"
 imgcase "webp VP8X with only the animation bit set" image/webp "$FX/a" "ok:100 height=100 preview=none"
+{ printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0'; } > "$FX/a"
+imgcase "webp VP8X cut off before the flags byte (20 bytes): never staged" image/webp "$FX/a" closed
+{ printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x02'; } > "$FX/a"
+imgcase "webp VP8X cut off right after the flags byte (21 bytes, animation set): never staged" image/webp "$FX/a" closed
 # a hostile JPEG must be refused quickly (the old walk forked one od per step)
 now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 mk_png 0 100 > "$FX/base"; setclip image/png; cp "$FX/base" "$W/clip.image_png"; t0=$(now); "$P/grab.sh" clipboard >/dev/null; t1=$(now)

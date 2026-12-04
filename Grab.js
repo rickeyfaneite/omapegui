@@ -318,6 +318,34 @@ function previewPlaceholder(item) {
   if (info) parts.push(info)
   return "No preview" + (parts.length ? " (" + parts.join(", ") + ")" : "")
 }
+// Cards (History and saved clips) are decided from what `file -b` says about the content, plus,
+// for WebP, the VP8X flags byte (offset 20, animation bit 0x02): only PNG, JPEG and a static WebP
+// are previewed. Anything else, an empty description, or a WebP whose flags byte could not be read
+// (animFlag is the decimal text of that byte) gets no preview (fail closed).
+function cardKind(desc) {
+  var d = String(desc === undefined || desc === null ? "" : desc).trim()
+  if (/^PNG image data/.test(d)) return "png"
+  if (/^JPEG image data/.test(d)) return "jpeg"
+  if (/^GIF image data/.test(d)) return "gif"
+  if (/Web\/P image/i.test(d)) return "webp"
+  return ""
+}
+function cardPreviewable(desc, animFlag) {
+  var k = cardKind(desc)
+  if (k === "png" || k === "jpeg") return true
+  if (k !== "webp") return false
+  var s = String(animFlag === undefined || animFlag === null ? "" : animFlag).trim()
+  if (!/^\d{1,3}$/.test(s)) return false
+  var n = parseInt(s, 10)
+  return n <= 255 && (n & 2) === 0
+}
+function cardNoPreviewNote(desc, animFlag) {
+  var k = cardKind(desc)
+  if (k === "gif") return "No preview (GIF)"
+  if (k === "webp") return "No preview (WebP)"
+  return "No preview"
+}
+
 function imageInfo(item) {
   if (!item || item.kind !== "image" || !(item.width > 0) || !(item.height > 0)) return ""
   return item.width + " x " + item.height
@@ -355,7 +383,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imagePreviewable: imagePreviewable, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

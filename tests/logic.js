@@ -509,6 +509,21 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.strictEqual(G.imagePreviewable(imgm("image/png", " preview=ok")), false)                           // no dimensions
   assert.strictEqual(G.imagePreviewable({ kind: "text", preview: "ok", mime: "image/png", width: 1, height: 1 }), false)
   assert.strictEqual(G.imagePreviewable(null), false)
+  // cards: decided from the file content, never its name or offered type
+  assert.strictEqual(G.cardPreviewable("PNG image data, 800 x 600, 8-bit/color RGBA, non-interlaced", ""), true)
+  assert.strictEqual(G.cardPreviewable("JPEG image data, JFIF standard 1.01, 800 x 600", ""), true)
+  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8X, 100 x 100", "16"), true)    // alpha only
+  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8 encoding, 100 x 100", "0"), true)
+  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8X, 100 x 100", "18"), false)   // animation bit
+  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8X, 100 x 100", "2"), false)
+  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8X, 100 x 100", ""), false)     // flags unreadable
+  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8X, 100 x 100", "x"), false)
+  assert.strictEqual(G.cardPreviewable("GIF image data, version 89a, 800 x 600", ""), false)
+  assert.strictEqual(G.cardPreviewable("GIF image data, version 89a, 800 x 600", "0"), false)            // a GIF saved with a .png name is still GIF
+  for (const d of ["", "   ", "data", "SVG Scalable Vector Graphics image", "ASCII text", undefined, null]) assert.strictEqual(G.cardPreviewable(d, "0"), false, String(d))
+  assert.strictEqual(G.cardNoPreviewNote("GIF image data, 1 x 1", ""), "No preview (GIF)")
+  assert.strictEqual(G.cardNoPreviewNote("RIFF data, Web/P image, VP8X", "18"), "No preview (WebP)")
+  assert.strictEqual(G.cardNoPreviewNote("", ""), "No preview")
   assert.strictEqual(G.previewPlaceholder(imgm("image/gif", " width=800 height=600 preview=none")), "No preview (GIF, 800 x 600)")
   assert.strictEqual(G.previewPlaceholder(imgm("image/webp", " preview=none")), "No preview (WebP)")
   assert.strictEqual(G.previewPlaceholder({ kind: "text" }), "")
