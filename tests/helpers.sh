@@ -156,7 +156,7 @@ echo "---- grab.sh (stub wl-paste, hyprctl, timeout)"
 "$P/setup.sh" >/dev/null
 W="$T/wl"; mkdir -p "$W"
 # GNU timeout is not on every machine; the stub only runs the command.
-command -v timeout >/dev/null 2>&1 || { printf '#!/bin/bash\nshift\nexec "$@"\n' > "$T/bin/timeout"; chmod +x "$T/bin/timeout"; }
+command -v timeout >/dev/null 2>&1 || { printf '#!/bin/bash\nsecs=$1; shift\nexec perl -e '"'"'alarm shift; exec @ARGV or exit 127'"'"' "${secs%%.*}" "$@"\n' > "$T/bin/timeout"; chmod +x "$T/bin/timeout"; }
 cat > "$T/bin/wl-paste" <<'S'
 #!/bin/bash
 # State in $W: types, clip.text, clip.image_png, primary, events (one line per selection event).
@@ -168,7 +168,7 @@ if [[ $watch == 1 && $primary == 1 ]]; then
   echo $$ >> "$W/pids"
   cmd=("$@")
   launch() { local k=$1 f=$2 st; st=$(cat "$W/pstate.$k" 2>/dev/null || cat "$W/pstate" 2>/dev/null || echo data); [[ $f == /dev/null ]] && st=nil
-    ( { [[ -f $W/pdelay.$k ]] && sleep "$(cat "$W/pdelay.$k")"; cat "$f"; } | CLIPBOARD_STATE=$st "${cmd[@]}" ) & echo $! >> "$W/pids"; }
+    ( { [[ -f $W/pdelay.$k ]] && sleep "$(cat "$W/pdelay.$k")"; if [[ -f $W/pstall.$k ]]; then head -c $(( $(wc -c < "$f") / 2 )) "$f"; sleep 10; else cat "$f"; fi; } | CLIPBOARD_STATE=$st "${cmd[@]}" ) & echo $! >> "$W/pids"; }
   if [[ ! -f $W/nopevent ]]; then if [[ -s $W/primary ]]; then launch 1 "$W/primary"; else launch 1 /dev/null; fi; fi
   last=1
   while true; do
@@ -196,7 +196,7 @@ if [[ $watch == 1 ]]; then
         if [[ -f $W/concurrent ]]; then
           # handlers overlap; a delay holds back the launch (launchdelay.K) or the data on stdin (delay.K)
           ( [[ -f $W/launchdelay.$k ]] && sleep "$(cat "$W/launchdelay.$k")"
-            { [[ -f $W/delay.$k ]] && sleep "$(cat "$W/delay.$k")"; cat "$W/feed.$k"; } | CLIPBOARD_STATE=$st "$@" ) &
+            { [[ -f $W/delay.$k ]] && sleep "$(cat "$W/delay.$k")"; if [[ -f $W/stall.$k ]]; then head -c $(( $(wc -c < "$W/feed.$k") / 2 )) "$W/feed.$k"; sleep 10; else cat "$W/feed.$k"; fi; } | CLIPBOARD_STATE=$st "$@" ) &
           echo $! >> "$W/pids"; sleep 0.05
         else
           echo 0 > "$W/hl.n"; echo on > "$W/hl.on"
@@ -480,6 +480,22 @@ pgrep -f omapegui-grab-ev >/dev/null && ok "a handler was running when the signa
 kill -TERM $gp; wait $gp 2>/dev/null
 settle_check "TERM during a handler run"
 pgrep -f omapegui-grab-ev >/dev/null && bad "a handler process survives" || ok "no handler process survives"
+
+echo "---- grab.sh: a stalled or failed read is never a complete one"
+export OMAPEGUI_GRAB_READ_TIMEOUT=1
+setcopy 'text/plain'; touch "$W/concurrent"; printf 'a long selection whose owner stalls half way through the transfer' > "$W/feed.1"; touch "$W/stall.1"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "copy: a text transfer that stalls -> changed, no truncated clip" || { bad "stalled text"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "stalled text: no partial file kept" || bad "partial file left (text)"
+setcopy 'image/png'; touch "$W/concurrent"; { png; head -c 4000 /dev/zero | tr '\0' 'z'; } > "$W/feed.1"; touch "$W/stall.1"; n0=$(nimg)
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" && $(nimg) == $n0 ]] && ok "copy: an image transfer that stalls (signature already valid) -> changed, nothing staged" || { bad "stalled image"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "stalled image: no partial file kept" || bad "partial file left (image)"
+reset_wl; printf 'a long highlighted text that stalls in the middle of the transfer' > "$W/primary"; touch "$W/pstall.1"
+out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "PRIMARY: a stalled transfer -> changed" || { bad "stalled primary"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "stalled PRIMARY: no partial file kept" || bad "partial file left (primary)"
+unset OMAPEGUI_GRAB_READ_TIMEOUT
+# binary payload labelled as text (an image event replaced by a text offer before the listing)
+setcopy 'text/plain'; printf 'bin\000ary' > "$W/after"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "copy: a NUL byte in a text payload -> changed" || { bad "binary as text"; echo "$out"; }
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"

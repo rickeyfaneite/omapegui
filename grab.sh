@@ -156,30 +156,34 @@ focus_is_target() {
 #   image only when no text type is offered at all, the first offered type is an allowed
 #   image type, and the payload's magic bytes match it (a mismatch is "changed"). The
 #   offered types are listed before and after, and a hint in either is "sensitive".
+# A read that times out or fails (an owner that sends part of the data and stalls) is
+# "changed", never a truncated clip; a NUL byte in a clipboard text payload is "changed" too.
 handler='
-d=$1 tl=$2 il=$3 src=$4
+d=$1 tl=$2 il=$3 src=$4 rt=${5:-3}
+isbin() { [ "$(tr -d "\\000" <"$1" | wc -c)" -ne "$(wc -c <"$1")" ]; }
 e=$(mktemp -d "$d/e.XXXXXX") || exit 1
 id=${e##*/}
 echo "$id" >>"$d/started"
 st=${CLIPBOARD_STATE:-nil}
 hint() { printf %s "$1" | grep -qix x-kde-passwordManagerHint; }
 if [ "$st" = data ] && [ "$src" = primary ]; then
-  timeout 3 head -c $((tl + 1)) >"$e/dat"
-  if [ "$(tr -d "\\000" <"$e/dat" | wc -c)" -ne "$(wc -c <"$e/dat")" ]; then st=empty
+  if ! timeout "$rt" head -c $((tl + 1)) >"$e/dat"; then st=changed
+  elif isbin "$e/dat"; then st=empty
   else echo text >"$e/kind"; fi
 elif [ "$st" = data ]; then
   t1=$(timeout 3 wl-paste -l 2>/dev/null)
   mime=
   if hint "$t1"; then st=sensitive
   elif printf %s "$t1" | grep -qi "^text/plain\|^UTF8_STRING\$\|^STRING\$"; then
-    timeout 3 head -c $((tl + 1)) >"$e/dat"
-    echo text >"$e/kind"
+    if ! timeout "$rt" head -c $((tl + 1)) >"$e/dat"; then st=changed
+    elif isbin "$e/dat"; then st=changed
+    else echo text >"$e/kind"; fi
   elif printf %s "$t1" | grep -qi "^text/\|^UTF8_STRING\$\|^STRING\$"; then st=empty
   else
     first=$(printf %s "$t1" | head -n 1)
     case $first in image/png | image/jpeg | image/webp | image/gif) mime=$first ;; *) st=empty ;; esac
-    if [ -n "$mime" ]; then
-      timeout 3 head -c $((il + 1)) >"$e/dat"
+    if [ -n "$mime" ] && ! timeout "$rt" head -c $((il + 1)) >"$e/dat"; then st=changed
+    elif [ -n "$mime" ]; then
       h=$(head -c 12 "$e/dat" | od -An -tx1 | tr -d " \n")
       ok=
       case $mime in
@@ -204,7 +208,7 @@ ev=$(mktemp -d "${runtime%/}/omapegui-grab-ev.XXXXXX") || exit 1
 : >"$ev/started"; : >"$ev/log"
 pflag=()
 [[ $mode == primary ]] && pflag=(-p)
-( exec wl-paste ${pflag[@]+"${pflag[@]}"} --watch sh -c "$handler" sh "$ev" $text_limit $image_limit "$mode" ) >/dev/null 2>&1 &
+( exec wl-paste ${pflag[@]+"${pflag[@]}"} --watch sh -c "$handler" sh "$ev" $text_limit $image_limit "$mode" "${OMAPEGUI_GRAB_READ_TIMEOUT:-3}" ) >/dev/null 2>&1 &
 watcher=$!
 bg+=($watcher)
 

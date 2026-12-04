@@ -287,6 +287,12 @@ function sourceLabel(item) {
   return item.src === "primary" ? "Selection" : "Copied"
 }
 
+// After the PRIMARY helper answered with nothing to save: stop here (show the message), or
+// fall back to the Ctrl+C copy attempt? Too large, sensitive and unsupported answers never fall back.
+function primaryStops(g, ctrlCAllowed) {
+  return g.reason === "toolarge" || g.reason === "sensitive" || g.reason === "unsupported" || !ctrlCAllowed
+}
+
 // The message for a helper answer that has nothing to save.
 function noneMessage(g) {
   if (!g) return "Could not read the selection"
@@ -317,7 +323,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, primaryStops: primaryStops,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }
