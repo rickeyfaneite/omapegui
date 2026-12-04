@@ -520,6 +520,10 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.strictEqual(G.cardPreviewable(WEBP, VP8L), true)            // lossless previews
   assert.strictEqual(G.cardPreviewable(WEBP, VP8), true)             // lossy previews
   assert.strictEqual(G.cardPreviewable(WEBP, VP8X_STATIC), true)
+  // libmagic 5.4x on Omarchy words it "WebP image", not "Web/P image" (seen on a real laptop)
+  const WEBP_REAL = "RIFF (little-endian) data, WebP image, VP8 encoding, 1x1, Scaling: [none]x[none], YUV color, decoders should clamp"
+  assert.strictEqual(G.cardPreviewable(WEBP_REAL, VP8), true)
+  assert.strictEqual(G.cardPreviewable(WEBP_REAL, VP8X_ANIM), false)
   assert.strictEqual(G.cardPreviewable(WEBP, VP8X_ANIM), false)
   assert.strictEqual(G.cardPreviewable(WEBP, VP8X_ANIM_ONLY), false)
   assert.strictEqual(G.cardPreviewable(WEBP, "86 80 56 88 10"), false)           // VP8X cut off before the flags byte

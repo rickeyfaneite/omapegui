@@ -329,7 +329,7 @@ function cardKind(desc) {
   if (/^PNG image data/.test(d)) return "png"
   if (/^JPEG image data/.test(d)) return "jpeg"
   if (/^GIF image data/.test(d)) return "gif"
-  if (/Web\/P image/i.test(d)) return "webp"
+  if (/Web\/?P image/i.test(d)) return "webp"
   return ""
 }
 function parseHeadBytes(text) {
