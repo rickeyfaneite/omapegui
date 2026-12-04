@@ -318,10 +318,12 @@ function previewPlaceholder(item) {
   if (info) parts.push(info)
   return "No preview" + (parts.length ? " (" + parts.join(", ") + ")" : "")
 }
-// Cards (History and saved clips) are decided from what `file -b` says about the content, plus,
-// for WebP, the VP8X flags byte (offset 20, animation bit 0x02): only PNG, JPEG and a static WebP
-// are previewed. Anything else, an empty description, or a WebP whose flags byte could not be read
-// (animFlag is the decimal text of that byte) gets no preview (fail closed).
+// Cards (History and saved clips) are decided from what `file -b` says about the content, plus
+// the nine bytes at offsets 12-20 of the file (decimal, space separated): for a WebP, bytes 12-15
+// name the first chunk and byte 20 is the VP8X flags byte ONLY when that chunk is "VP8X" (bit 0x02 is
+// animation). A VP8 or VP8L WebP is always static (their byte 20 is not a flag). Only PNG, JPEG and a
+// static WebP are previewed; anything else, an empty description, or a WebP whose bytes could not be
+// read or whose first chunk is unknown gets no preview (fail closed).
 function cardKind(desc) {
   var d = String(desc === undefined || desc === null ? "" : desc).trim()
   if (/^PNG image data/.test(d)) return "png"
@@ -330,20 +332,63 @@ function cardKind(desc) {
   if (/Web\/P image/i.test(d)) return "webp"
   return ""
 }
-function cardPreviewable(desc, animFlag) {
+function parseHeadBytes(text) {
+  var s = String(text === undefined || text === null ? "" : text).trim()
+  if (s === "") return []
+  var parts = s.split(/\s+/), out = []
+  for (var i = 0; i < parts.length; i++) {
+    if (!/^\d{1,3}$/.test(parts[i])) return []
+    var n = parseInt(parts[i], 10)
+    if (n > 255) return []
+    out.push(n)
+  }
+  return out
+}
+// "static", "animated" or "unknown" for a WebP, from the bytes at offsets 12-20.
+function webpMotion(headBytes) {
+  var b = parseHeadBytes(headBytes)
+  if (b.length < 4) return "unknown"
+  var tag = String.fromCharCode(b[0], b[1], b[2], b[3])
+  if (tag === "VP8 " || tag === "VP8L") return "static"
+  if (tag === "VP8X") {
+    if (b.length < 9) return "unknown"
+    return (b[8] & 2) === 0 ? "static" : "animated"
+  }
+  return "unknown"
+}
+function cardPreviewable(desc, headBytes) {
   var k = cardKind(desc)
   if (k === "png" || k === "jpeg") return true
   if (k !== "webp") return false
-  var s = String(animFlag === undefined || animFlag === null ? "" : animFlag).trim()
-  if (!/^\d{1,3}$/.test(s)) return false
-  var n = parseInt(s, 10)
-  return n <= 255 && (n & 2) === 0
+  return webpMotion(headBytes) === "static"
 }
-function cardNoPreviewNote(desc, animFlag) {
+function cardNoPreviewNote(desc, headBytes) {
   var k = cardKind(desc)
   if (k === "gif") return "No preview (GIF)"
   if (k === "webp") return "No preview (WebP)"
   return "No preview"
+}
+
+// The probe the panel runs over the images it shows (one line each): path, size, mtime, the nine
+// head bytes, then what `file` says. Kept here so the tests can run the very same script.
+var probeScript = "t=$(printf '\\t'); for f in \"$@\"; do printf '%s\\t' \"$f\"; if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then " +
+  "stat -c \"%s$t%Y$t\" -- \"$f\" 2>/dev/null | tr -d '\\n'; " +
+  "od -An -tu1 -j12 -N9 -- \"$f\" 2>/dev/null | tr -s ' \\n' ' ' | sed 's/^ //; s/ $//'; printf '%s' \"$t\"; " +
+  "file -b -- \"$f\" 2>/dev/null | head -1; else echo; fi; done"
+
+// The probe's output as { path: { bytes, mtime (ms), width, height, desc, head } }. A line that is
+// short, or whose description has no dimensions, is left out (the caller marks it "failed").
+function parseProbe(text) {
+  var out = {}
+  var lines = String(text === undefined || text === null ? "" : text).split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var f = lines[i].split("\t")
+    if (f.length < 5) continue
+    var dims = f[4].match(/(\d+)\s*x\s*(\d+)/)
+    if (!dims) continue
+    out[f[0]] = { bytes: Number(f[1]) || 0, mtime: (Number(f[2]) || 0) * 1000, width: Number(dims[1]), height: Number(dims[2]), desc: f[4], head: f[3] }
+  }
+  return out
 }
 
 function imageInfo(item) {
@@ -383,7 +428,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, parseProbe: parseProbe, probeScript: probeScript, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

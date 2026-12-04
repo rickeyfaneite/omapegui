@@ -739,8 +739,7 @@ Item {
     root.probeQueue = root.probeQueue.slice(40)
     root.probeRunning = true
     // A probe that overruns its deadline, or fails, leaves its images without a preview.
-    root.runCapture(["sh", "-c",
-      "t=$(printf '\\t'); for f in \"$@\"; do printf '%s\\t' \"$f\"; if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then stat -c \"%s$t%Y$t\" -- \"$f\" 2>/dev/null | tr -d '\\n'; od -An -tu1 -j20 -N1 -- \"$f\" 2>/dev/null | tr -d ' \\n'; printf '%s' \"$t\"; file -b -- \"$f\" 2>/dev/null | head -1; else echo; fi; done",
+    root.runCapture(["sh", "-c", Grab.probeScript,
       "probe"].concat(batch), 8000, function(ok, text) {
       root.probeRunning = false
       root.applyProbe(ok ? text : "", batch)
@@ -751,23 +750,10 @@ Item {
   function applyProbe(text, batch) {
     var next = {}
     for (var k in root.imageMeta) next[k] = root.imageMeta[k]
-    var lines = String(text || "").split("\n")
-    for (var i = 0; i < lines.length; i++) {
-      var f = lines[i].split("\t")
-      // path, size, mtime, byte 20 (a WebP's VP8X flags), then what `file` says about the content
-      if (f.length < 5) continue
+    var parsed = Grab.parseProbe(text)
+    for (var p in parsed) {
       // A result for an image that is no longer shown is dropped, not cached.
-      if (!root.shownPaths[f[0]]) continue
-      var dims = f[4].match(/(\d+)\s*x\s*(\d+)/)
-      if (!dims) continue
-      next[f[0]] = {
-        bytes: Number(f[1]) || 0,
-        mtime: (Number(f[2]) || 0) * 1000,
-        width: Number(dims[1]),
-        height: Number(dims[2]),
-        desc: f[4],
-        anim: f[3]
-      }
+      if (root.shownPaths[p]) next[p] = parsed[p]
     }
     for (var j = 0; j < batch.length; j++) {
       if (root.shownPaths[batch[j]] && !next[batch[j]]) next[batch[j]] = { failed: true, bytes: 0, mtime: 0, width: 0, height: 0 }
@@ -798,7 +784,7 @@ Item {
     if (meta.bytes > root.previewMaxBytes || meta.width * meta.height > root.previewMaxPixels) return ""
     // Decided from the file's content (what `file` reports), never its name or offered type:
     // only PNG, JPEG and static WebP are decoded inside the shell.
-    if (!Grab.cardPreviewable(meta.desc, meta.anim)) return ""
+    if (!Grab.cardPreviewable(meta.desc, meta.head)) return ""
     return row.previewImage
   }
 
@@ -809,7 +795,7 @@ Item {
     if (meta.failed || !meta.width) return "No preview"
     if (meta.bytes > root.previewMaxBytes || meta.width * meta.height > root.previewMaxPixels)
       return "Too large to preview\n" + meta.width + " \u00d7 " + meta.height
-    if (!Grab.cardPreviewable(meta.desc, meta.anim)) return Grab.cardNoPreviewNote(meta.desc, meta.anim)
+    if (!Grab.cardPreviewable(meta.desc, meta.head)) return Grab.cardNoPreviewNote(meta.desc, meta.head)
     return ""
   }
 

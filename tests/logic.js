@@ -509,21 +509,38 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.strictEqual(G.imagePreviewable(imgm("image/png", " preview=ok")), false)                           // no dimensions
   assert.strictEqual(G.imagePreviewable({ kind: "text", preview: "ok", mime: "image/png", width: 1, height: 1 }), false)
   assert.strictEqual(G.imagePreviewable(null), false)
-  // cards: decided from the file content, never its name or offered type
-  assert.strictEqual(G.cardPreviewable("PNG image data, 800 x 600, 8-bit/color RGBA, non-interlaced", ""), true)
-  assert.strictEqual(G.cardPreviewable("JPEG image data, JFIF standard 1.01, 800 x 600", ""), true)
-  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8X, 100 x 100", "16"), true)    // alpha only
-  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8 encoding, 100 x 100", "0"), true)
-  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8X, 100 x 100", "18"), false)   // animation bit
-  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8X, 100 x 100", "2"), false)
-  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8X, 100 x 100", ""), false)     // flags unreadable
-  assert.strictEqual(G.cardPreviewable("RIFF (little-endian) data, Web/P image, VP8X, 100 x 100", "x"), false)
-  assert.strictEqual(G.cardPreviewable("GIF image data, version 89a, 800 x 600", ""), false)
-  assert.strictEqual(G.cardPreviewable("GIF image data, version 89a, 800 x 600", "0"), false)            // a GIF saved with a .png name is still GIF
-  for (const d of ["", "   ", "data", "SVG Scalable Vector Graphics image", "ASCII text", undefined, null]) assert.strictEqual(G.cardPreviewable(d, "0"), false, String(d))
-  assert.strictEqual(G.cardNoPreviewNote("GIF image data, 1 x 1", ""), "No preview (GIF)")
-  assert.strictEqual(G.cardNoPreviewNote("RIFF data, Web/P image, VP8X", "18"), "No preview (WebP)")
+  // cards: decided from the file content (file -b) and the bytes at offsets 12-20, never the name or offered type
+  const PNG = "PNG image data, 800 x 600, 8-bit/color RGBA, non-interlaced", JPG = "JPEG image data, JFIF standard 1.01, 800 x 600"
+  const WEBP = "RIFF (little-endian) data, Web/P image, 100 x 100", GIF = "GIF image data, version 89a, 800 x 600"
+  const VP8X_STATIC = "86 80 56 88 10 0 0 0 16", VP8X_ANIM = "86 80 56 88 10 0 0 0 18", VP8X_ANIM_ONLY = "86 80 56 88 10 0 0 0 2"
+  const VP8L = "86 80 56 76 16 0 0 0 47"        // byte 20 is the 0x2f signature (bit 0x02 set): not a flag here
+  const VP8 = "86 80 56 32 20 0 0 0 144"        // byte 20 is the frame tag
+  assert.strictEqual(G.cardPreviewable(PNG, ""), true)
+  assert.strictEqual(G.cardPreviewable(JPG, ""), true)
+  assert.strictEqual(G.cardPreviewable(WEBP, VP8L), true)            // lossless previews
+  assert.strictEqual(G.cardPreviewable(WEBP, VP8), true)             // lossy previews
+  assert.strictEqual(G.cardPreviewable(WEBP, VP8X_STATIC), true)
+  assert.strictEqual(G.cardPreviewable(WEBP, VP8X_ANIM), false)
+  assert.strictEqual(G.cardPreviewable(WEBP, VP8X_ANIM_ONLY), false)
+  assert.strictEqual(G.cardPreviewable(WEBP, "86 80 56 88 10"), false)           // VP8X cut off before the flags byte
+  assert.strictEqual(G.cardPreviewable(WEBP, "86 80 56"), false)                 // 3 bytes
+  assert.strictEqual(G.cardPreviewable(WEBP, ""), false)                         // od missing or unreadable
+  assert.strictEqual(G.cardPreviewable(WEBP, "74 74 74 74 0 0 0 0 0"), false)    // unknown first chunk
+  assert.strictEqual(G.cardPreviewable(WEBP, "86 80 56 88 10 0 0 0 x"), false)
+  assert.strictEqual(G.cardPreviewable(WEBP, "86 80 56 88 10 0 0 0 300"), false)
+  assert.strictEqual(G.cardPreviewable(WEBP, undefined), false)
+  assert.strictEqual(G.cardPreviewable(GIF, ""), false)
+  assert.strictEqual(G.cardPreviewable(GIF, VP8L), false)               // a GIF saved with a .png name is still GIF
+  for (const d of ["", "   ", "data", "SVG Scalable Vector Graphics image", "ASCII text", undefined, null]) assert.strictEqual(G.cardPreviewable(d, VP8L), false, String(d))
+  assert.strictEqual(G.cardNoPreviewNote(GIF, ""), "No preview (GIF)")
+  assert.strictEqual(G.cardNoPreviewNote(WEBP, VP8X_ANIM), "No preview (WebP)")
   assert.strictEqual(G.cardNoPreviewNote("", ""), "No preview")
+  // the probe's lines
+  const line = (p, d, head) => [p, "1234", "1700000000", head, d].join("\t")
+  const pp = G.parseProbe([line("/a.png", PNG, ""), line("/b.webp", WEBP, VP8L), "/c\t", "short\t1\t2", line("/d.bin", "data", "0 0 0 0 0 0 0 0 0"), ""].join("\n"))
+  assert.deepStrictEqual(Object.keys(pp).sort(), ["/a.png", "/b.webp"])
+  assert.deepStrictEqual(pp["/b.webp"], { bytes: 1234, mtime: 1700000000000, width: 100, height: 100, desc: WEBP, head: VP8L })
+  assert.strictEqual(G.parseProbe(undefined) && Object.keys(G.parseProbe(undefined)).length, 0)
   assert.strictEqual(G.previewPlaceholder(imgm("image/gif", " width=800 height=600 preview=none")), "No preview (GIF, 800 x 600)")
   assert.strictEqual(G.previewPlaceholder(imgm("image/webp", " preview=none")), "No preview (WebP)")
   assert.strictEqual(G.previewPlaceholder({ kind: "text" }), "")

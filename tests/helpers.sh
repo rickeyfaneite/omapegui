@@ -636,6 +636,53 @@ setclip image/jpeg; cp "$FX/a" "$W/clip.image_jpeg"; t0=$(now); out=$("$P/grab.s
 setcopy 'image/png'; mk_png 30000 30000 > "$W/after.image"; n0=$(nimg)
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge limit=pixels" && $(nimg) == $n0 ]] && ok "copy mode: a bomb PNG is refused the same way" || { bad "copy bomb"; echo "$out"; }
 [[ $(leftover) == 0 ]] && ok "pixel budget cases: nothing left behind" || bad "temp left (pixel budget)"
+
+echo "---- the real card probe, run on fixture files and parsed by the real Grab.js"
+PB="$T/probe-bin"; mkdir -p "$PB"
+# GNU stat -c is not on every machine; a stand-in gives the same "size<TAB>mtime<TAB>" (only when needed)
+if ! stat -c %s "$T/stub.log" >/dev/null 2>&1; then
+  printf '#!/bin/bash\nf=${@: -1}\nexec /usr/bin/stat -f "%%z\t%%m\t" -- "$f"\n' > "$PB/stat"
+fi
+# libmagic wording differs between versions, so `file -b` is a stand-in that reads the same bytes
+cat > "$PB/file" <<'S'
+#!/bin/bash
+f=${@: -1}; h=$(od -An -tx1 -N12 -- "$f" | tr -d ' \n')
+case $h in
+  89504e47*) echo "PNG image data, 64 x 64, 8-bit/color RGBA, non-interlaced" ;;
+  ffd8ff*) echo "JPEG image data, JFIF standard 1.01, 64 x 64" ;;
+  47494638*) echo "GIF image data, version 89a, 64 x 64" ;;
+  52494646????????57454250*) echo "RIFF (little-endian) data, Web/P image, 64 x 64" ;;
+  *) echo "data" ;;
+esac
+S
+chmod +x "$PB"/*
+PF="$T/probefx"; mkdir -p "$PF"
+mk_png 64 64 > "$PF/png.png"; mk_jpeg 64 64 > "$PF/jpeg.jpg"; mk_gif 64 64 > "$PF/gif.gif"; mk_gif 64 64 > "$PF/gif-named.png"
+mk_webp_lossy 64 64 > "$PF/lossy.webp"; mk_webp_lossless 64 64 > "$PF/lossless.webp"
+{ printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0'; le24 63; le24 63; printf 'tinybody'; } > "$PF/vp8x-anim.webp"
+{ printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0'; le24 63; le24 63; printf 'tinybody'; } > "$PF/vp8x-static.webp"
+printf 'RIFF\x07\0\0\0WEBPVP8' > "$PF/webp15.webp"
+( cd "$SRC" && node -e 'process.stdout.write(require("./Grab.js").probeScript)' ) > "$T/probe.sh"
+ln -s "$PF/png.png" "$PF/link.png"
+out=$(cd "$PF" && PATH="$PB:$PATH" sh -c "$(cat "$T/probe.sh")" probe "$PF/png.png" "$PF/jpeg.jpg" "$PF/gif.gif" "$PF/gif-named.png" "$PF/lossy.webp" "$PF/lossless.webp" "$PF/vp8x-anim.webp" "$PF/vp8x-static.webp" "$PF/webp15.webp" "$PF/link.png" "$PF/missing.png")
+printf '%s' "$out" > "$T/probe.out"
+verdicts=$(cd "$SRC" && PF="$PF" node -e '
+const G = require("./Grab.js"), fs = require("fs")
+const m = G.parseProbe(fs.readFileSync(process.argv[1], "utf8"))
+const names = ["png.png","jpeg.jpg","gif.gif","gif-named.png","lossy.webp","lossless.webp","vp8x-anim.webp","vp8x-static.webp","webp15.webp","link.png","missing.png"]
+for (const n of names) { const e = m[process.env.PF + "/" + n]; console.log(n + "=" + (!e ? "failed" : G.cardPreviewable(e.desc, e.head) ? "ok" : "none")) }
+' "$T/probe.out" | tr '\n' ' ')
+want="png.png=ok jpeg.jpg=ok gif.gif=none gif-named.png=none lossy.webp=ok lossless.webp=ok vp8x-anim.webp=none vp8x-static.webp=ok webp15.webp=none link.png=failed missing.png=failed "
+[[ $verdicts == "$want" ]] && ok "the real probe + parser: PNG, JPEG, lossy, lossless and static VP8X preview; GIF (also named .png), animated VP8X and a 15-byte WebP do not; a symlink and a missing file fail" || { bad "probe verdicts"; echo "got:  $verdicts"; echo "want: $want"; cat -A "$T/probe.out" | head -12; }
+# every line has the five fields in the order the parser reads: path, size, mtime, head bytes, description
+awk -F'\t' 'NF >= 5 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9 ]*$/ { n++ } END { exit (n == 9 ? 0 : 1) }' "$T/probe.out" && ok "nine probe lines carry path, size, mtime, head bytes and description in order" || { bad "probe field order"; cat -A "$T/probe.out" | head; }
+# without od the head field is empty: the line keeps its shape and a WebP then has no preview
+out2=$(cd "$PF" && PATH="$PB:$PATH" sh -c "$(cat "$T/probe.sh" | sed 's/od -An/odmissing -An/')" probe "$PF/lossless.webp" "$PF/png.png")
+verdicts2=$(cd "$SRC" && PF="$PF" node -e '
+const G = require("./Grab.js"); const m = G.parseProbe(process.argv[1])
+for (const n of ["lossless.webp","png.png"]) { const e = m[process.env.PF + "/" + n]; console.log(n + "=" + (!e ? "failed" : G.cardPreviewable(e.desc, e.head) ? "ok" : "none")) }
+' "$out2" | tr '\n' ' ')
+[[ $verdicts2 == "lossless.webp=none png.png=ok " ]] && ok "no od: a WebP gets no preview (fail closed), a PNG still previews" || { bad "no-od probe"; echo "$verdicts2"; }
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"
