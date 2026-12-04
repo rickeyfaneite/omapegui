@@ -302,10 +302,10 @@ chk "copy needs a window address" 2 "$P/grab.sh" copy
 chk "copy refuses a bad address" 2 "$P/grab.sh" copy notanaddress
 
 # images: staged under their hash, private, over the cap rejected
-png() { printf '\x89PNG\r\n\x1a\n%s' "${1:-}"; }
+png() { printf '\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x40\0\0\0\x40\x08\x02\0\0\0%s' "${1:-}"; }
 reset_wl; printf 'image/png\n' > "$W/types"; png PNGBYTES > "$W/clip.image_png"; echo x > "$W/events"; png PNGBYTES2 > "$W/after.image"
 out=$("$P/grab.sh" copy 0xAAAA); name=$(png PNGBYTES2 | sha256sum | cut -d' ' -f1).png
-[[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=image/png name=$name" ]] && cmp -s <(png PNGBYTES2) "$S/images/$name" && ok "an image on the clipboard is saved under its hash" || { bad "image grab"; echo "$out"; }
+[[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=image/png name=$name width=64 height=64" ]] && cmp -s <(png PNGBYTES2) "$S/images/$name" && ok "an image on the clipboard is saved under its hash" || { bad "image grab"; echo "$out"; }
 [[ $(stat -c %a "$S/images/$name" 2>/dev/null || stat -f %Lp "$S/images/$name") == 600 ]] && ok "image file is private (0600)" || bad "image mode"
 reset_wl; printf 'image/png\n' > "$W/types"; { png; head -c 9437184 /dev/zero; } > "$W/clip.image_png"; echo x > "$W/events"; touch "$W/after.types"; printf 'image/png\n' > "$W/after.types"; cp "$W/clip.image_png" "$W/after.image"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge" ]] && ok "a 9 MiB image -> Too large" || { bad "image toolarge"; echo "$out"; }
@@ -414,14 +414,7 @@ n0=$(nimg); out=$("$P/grab.sh" copy 0xAAAA)
 # screenshot-style offer: image/png only
 setcopy 'image/png'; png SHOTPNG > "$W/after.image"
 out=$("$P/grab.sh" copy 0xAAAA); name=$(png SHOTPNG | sha256sum | cut -d' ' -f1).png
-[[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=image/png name=$name" ]] && ok "screenshot offer (image/png only): saved" || { bad "screenshot offer"; echo "$out"; }
-# every allowed format with matching magic bytes is accepted
-for spec in "image/jpeg:jpg:$(printf '\xff\xd8\xff\xe0JFIF')" "image/gif:gif:GIF89a-data" "image/gif:gif:GIF87a-data" "image/webp:webp:RIFF1234WEBPVP8 "; do
-  mime=${spec%%:*}; rest=${spec#*:}; ext=${rest%%:*}; body=${rest#*:}
-  setcopy "$mime"; printf '%s' "$body" > "$W/clip.${mime//\//_}"
-  out=$("$P/grab.sh" copy 0xAAAA); name=$(printf '%s' "$body" | sha256sum | cut -d' ' -f1).$ext
-  [[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=$mime name=$name" ]] && ok "$mime with matching magic bytes ($body): saved" || { bad "$mime magic"; echo "$out"; }
-done
+[[ $out == "OMAPEGUI-GRAB kind=image src=copied mime=image/png name=$name width=64 height=64" ]] && ok "screenshot offer (image/png only): saved" || { bad "screenshot offer"; echo "$out"; }
 # a payload that is not what the offer claims is refused
 setcopy 'image/png'; printf 'GIF89a-not-a-png' > "$W/clip.image_png"; printf 'GIF89a-not-a-png' > "$W/after.image"
 n0=$(nimg); out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" && $(nimg) == $n0 ]] && ok "image/png offer with GIF bytes: refused (changed), nothing staged" || { bad "magic mismatch"; echo "$out"; }
@@ -514,7 +507,7 @@ setclip $'text/plain\nx-kde-passwordManagerHint'; printf 'hunter2' > "$W/clip.te
 out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "clipboard: the hint in the listing -> sensitive" || { bad "clipboard hint"; echo "$out"; }
 n0=$(nimg)
 setclip 'image/png'; png CLIPPNG > "$W/clip.image_png"; name=$(png CLIPPNG | sha256sum | cut -d' ' -f1).png
-out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" ]] && ok "clipboard: an image-only offer with matching bytes is accepted" || { bad "clipboard image"; echo "$out"; }
+out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name width=64 height=64" ]] && ok "clipboard: an image-only offer with matching bytes is accepted" || { bad "clipboard image"; echo "$out"; }
 setclip $'text/html\nimage/png'; printf '<img>' > "$W/clip.text_html"; png CLIPPNG2 > "$W/clip.image_png"
 out=$("$P/grab.sh" clipboard); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "clipboard: text/html plus image refused" || { bad "clipboard html+image"; echo "$out"; }
 setclip 'image/png'; printf 'GIF89a-not-a-png' > "$W/clip.image_png"
@@ -546,6 +539,61 @@ out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied
 setcopy 'text/plain'; printf 'real copy' > "$W/after"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=copied\nreal copy' ]] && ok "both keys ok -> the copy is used, labelled src=copied" || { bad "both ok"; echo "$out"; }
 [[ $(leftover) == 0 ]] && ok "failed dispatches: nothing left behind" || bad "temp left (dispatch)"
+
+echo "---- grab.sh: the pixel budget is checked from the header before anything is staged"
+be32() { printf "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' $(( $1 >> 24 & 255 )) $(( $1 >> 16 & 255 )) $(( $1 >> 8 & 255 )) $(( $1 & 255 )))"; }
+le16() { printf "$(printf '\\x%02x\\x%02x' $(( $1 & 255 )) $(( $1 >> 8 & 255 )))"; }
+le24() { printf "$(printf '\\x%02x\\x%02x\\x%02x' $(( $1 & 255 )) $(( $1 >> 8 & 255 )) $(( $1 >> 16 & 255 )))"; }
+le32() { printf "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' $(( $1 & 255 )) $(( $1 >> 8 & 255 )) $(( $1 >> 16 & 255 )) $(( $1 >> 24 & 255 )))"; }
+mk_png()  { printf '\x89PNG\r\n\x1a\n\0\0\0\rIHDR'; be32 "$1"; be32 "$2"; printf '\x08\x02\0\0\0tinybody'; }
+mk_gif()  { printf 'GIF89a'; le16 "$1"; le16 "$2"; printf '\x80\0\0tinybody'; }
+mk_webp_lossy() { printf 'RIFF\x20\0\0\0WEBPVP8 \x14\0\0\0\x90\x01\0\x9d\x01\x2a'; le16 "$1"; le16 "$2"; printf 'tinybody'; }
+mk_webp_lossless() { printf 'RIFF\x20\0\0\0WEBPVP8L\x10\0\0\0\x2f'; le32 $(( ($1 - 1) | (($2 - 1) << 14) )); printf 'tinybody'; }
+mk_webp_vp8x() { printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0'; le24 $(( $1 - 1 )); le24 $(( $2 - 1 )); printf 'tinybody'; }
+mk_jpeg() { printf '\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0'; printf '\xff\xc0\0\x11\x08'; printf "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' $(( $2 >> 8 & 255 )) $(( $2 & 255 )) $(( $1 >> 8 & 255 )) $(( $1 & 255 )))"; printf '\x03\x01\x22\0\x02\x11\x01\x03\x11\x01tinybody'; }
+mk_jpeg_exif() { printf '\xff\xd8\xff\xe1\0\x10Exif\0\0MM\0*\0\0\0\x08\xff\xdb\0\x04\0\0'; printf '\xff\xc2\0\x11\x08'; printf "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' $(( $2 >> 8 & 255 )) $(( $2 & 255 )) $(( $1 >> 8 & 255 )) $(( $1 & 255 )))"; printf '\x03\x01\x22\0\x02\x11\x01\x03\x11\x01tinybody'; }
+# imgcase LABEL MIME FILE EXPECTED-TAIL: clipboard mode on that image; the tail is what must follow "kind="
+imgcase() {
+  local label=$1 mime=$2 f=$3 want=$4 out name ext before
+  case $mime in image/png) ext=png ;; image/gif) ext=gif ;; image/webp) ext=webp ;; image/jpeg) ext=jpg ;; esac
+  setclip "$mime"; cp "$f" "$W/clip.${mime//\//_}"; before=$(nimg)
+  out=$("$P/grab.sh" clipboard); name=$(sha256sum < "$f" | cut -d' ' -f1).$ext
+  case $want in
+    ok:*) [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=$mime name=$name width=${want#ok:}" ]] && ok "$label: accepted" || { bad "$label"; echo "$out"; } ;;
+    pixels) [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge limit=pixels" && $(nimg) == $before ]] && ok "$label: over budget -> toolarge (pixel limit), nothing staged" || { bad "$label"; echo "$out"; } ;;
+    closed) [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" && $(nimg) == $before ]] && ok "$label: size unreadable -> refused, nothing staged" || { bad "$label"; echo "$out"; } ;;
+  esac
+}
+FX="$T/fixtures"; mkdir -p "$FX"
+for fmt in png:image/png:mk_png gif:image/gif:mk_gif webp-lossy:image/webp:mk_webp_lossy webp-lossless:image/webp:mk_webp_lossless webp-vp8x:image/webp:mk_webp_vp8x jpeg:image/jpeg:mk_jpeg; do
+  name=${fmt%%:*}; rest=${fmt#*:}; mime=${rest%%:*}; mk=${rest#*:}
+  $mk 5000 5000 > "$FX/a"; imgcase "$name 5000x5000 (exactly 25 MP)" "$mime" "$FX/a" "ok:5000 height=5000"
+  $mk 5001 5000 > "$FX/b"; imgcase "$name 5001x5000 (one column over)" "$mime" "$FX/b" pixels
+done
+for fmt in png:image/png:mk_png gif:image/gif:mk_gif webp-vp8x:image/webp:mk_webp_vp8x jpeg:image/jpeg:mk_jpeg; do
+  name=${fmt%%:*}; rest=${fmt#*:}; mime=${rest%%:*}; mk=${rest#*:}
+  $mk 12000 100 > "$FX/a"; imgcase "$name 12000x100 (side at the limit)" "$mime" "$FX/a" "ok:12000 height=100"
+  $mk 12001 100 > "$FX/b"; imgcase "$name 12001x100 (side over the limit)" "$mime" "$FX/b" pixels
+done
+mk_png 6000 4000 > "$FX/a"; imgcase "png 6000x4000 photo" image/png "$FX/a" "ok:6000 height=4000"
+mk_png 7680 2160 > "$FX/a"; imgcase "png 7680x2160 dual-4K screenshot" image/png "$FX/a" "ok:7680 height=2160"
+mk_png 30000 30000 > "$FX/a"; imgcase "png decompression bomb (declares 30000x30000, tiny body)" image/png "$FX/a" pixels
+mk_jpeg_exif 4000 3000 > "$FX/a"; imgcase "jpeg with an EXIF segment before the frame header (progressive SOF2)" image/jpeg "$FX/a" "ok:4000 height=3000"
+mk_jpeg_exif 8000 8000 > "$FX/a"; imgcase "jpeg with EXIF, 8000x8000" image/jpeg "$FX/a" pixels
+mk_png 100 100 | head -c 20 > "$FX/a"; imgcase "png cut off inside the header" image/png "$FX/a" closed
+{ printf '\x89PNG\r\n\x1a\n'; printf 'garbage garbage garbage garbage'; } > "$FX/a"; imgcase "png magic followed by garbage" image/png "$FX/a" closed
+{ printf 'GIF89a'; printf 'xx'; } > "$FX/a"; imgcase "gif cut off after the magic" image/gif "$FX/a" closed
+{ printf 'RIFF\x20\0\0\0WEBPVP8X'; printf '\x0a\0'; } > "$FX/a"; imgcase "webp cut off inside the VP8X chunk" image/webp "$FX/a" closed
+{ printf 'RIFF\x20\0\0\0WEBPJUNK\x10\0\0\0'; head -c 20 /dev/zero; } > "$FX/a"; imgcase "webp with an unknown first chunk" image/webp "$FX/a" closed
+{ printf '\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0'; printf '\xff\xda\0\x08'; } > "$FX/a"; imgcase "jpeg whose scan starts before any frame header" image/jpeg "$FX/a" closed
+{ printf '\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0'; } > "$FX/a"; imgcase "jpeg with no frame header at all" image/jpeg "$FX/a" closed
+mk_png 0 100 > "$FX/a"; imgcase "png whose width field is zero" image/png "$FX/a" closed
+mk_png 100 0 > "$FX/a"; imgcase "png whose height field is zero" image/png "$FX/a" closed
+mk_gif 0 0 > "$FX/a"; imgcase "gif of size zero" image/gif "$FX/a" closed
+# the copy path stages through the same check
+setcopy 'image/png'; mk_png 30000 30000 > "$W/after.image"; n0=$(nimg)
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge limit=pixels" && $(nimg) == $n0 ]] && ok "copy mode: a bomb PNG is refused the same way" || { bad "copy bomb"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "pixel budget cases: nothing left behind" || bad "temp left (pixel budget)"
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"

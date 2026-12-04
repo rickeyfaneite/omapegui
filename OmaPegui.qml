@@ -2908,14 +2908,41 @@ Item {
             textFormat: Text.PlainText
           }
 
+          // The file is handed to the decoder only after the helper answered, and only when its
+          // declared size passed the pixel budget; scaling happens at decode (bounded sourceSize).
           Image {
-            visible: !!root.pickItem && root.pickItem.kind === "image"
+            visible: !!root.pickItem && root.pickItem.kind === "image" && Grab.imageWithinBudget(root.pickItem)
             anchors.fill: parent
             anchors.margins: Style.space(4)
-            source: (root.pickItem && root.pickItem.kind === "image") ? Util.fileUrl(root.imagesDir + "/" + root.pickItem.name) : ""
+            source: (root.pickItem && root.pickItem.kind === "image" && Grab.imageWithinBudget(root.pickItem)) ? Util.fileUrl(root.imagesDir + "/" + root.pickItem.name) : ""
             fillMode: Image.PreserveAspectFit
-            sourceSize.height: Style.space(120)
+            sourceSize.width: 640
+            sourceSize.height: 640
             asynchronous: true
+            cache: false
+          }
+
+          Text {
+            visible: !!root.pickItem && root.pickItem.kind === "image" && !Grab.imageWithinBudget(root.pickItem)
+            anchors.centerIn: parent
+            text: "No preview" + (Grab.imageInfo(root.pickItem) ? " (" + Grab.imageInfo(root.pickItem) + ")" : "")
+            color: root.textColor
+            opacity: 0.7
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            textFormat: Text.PlainText
+          }
+
+          Text {
+            visible: !!root.pickItem && root.pickItem.kind === "image" && Grab.imageInfo(root.pickItem) !== ""
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.margins: Style.space(6)
+            text: Grab.imageInfo(root.pickItem)
+            color: root.accent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            textFormat: Text.PlainText
           }
         }
 

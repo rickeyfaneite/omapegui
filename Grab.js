@@ -244,7 +244,9 @@ function parseGrab(output) {
   var none = function(reason) { return { kind: "none", src: src, mime: "", name: "", text: "", reason: reason } }
   if (fields.kind === "none") {
     var r = fields.reason
-    return none(r === "unchanged" || r === "toolarge" || r === "changed" || r === "sensitive" || r === "unsupported" || r === "failed" ? r : "empty")
+    var nn = none(r === "unchanged" || r === "toolarge" || r === "changed" || r === "sensitive" || r === "unsupported" || r === "failed" ? r : "empty")
+    nn.limit = fields.limit === "pixels" ? "pixels" : ""
+    return nn
   }
   if (fields.kind === "text") {
     if (body.trim() === "") return none("empty")
@@ -252,7 +254,8 @@ function parseGrab(output) {
   }
   if (fields.kind === "image") {
     if (!imageNamePattern.test(String(fields.name || "")) || imageMimes.indexOf(String(fields.mime || "")) < 0) return null
-    return { kind: "image", src: src, mime: fields.mime, name: fields.name, text: "", reason: "" }
+    var dim = function(v) { var n = parseInt(v, 10); return isFinite(n) && n > 0 && n < 1000000 ? n : 0 }
+    return { kind: "image", src: src, mime: fields.mime, name: fields.name, text: "", reason: "", width: dim(fields.width), height: dim(fields.height) }
   }
   return null
 }
@@ -290,11 +293,25 @@ function nextStep(g, ctrlCAllowed) {
   return ctrlCAllowed ? "ctrlc" : "clipboard"
 }
 
+// The pixel budget the helper enforces before staging an image: at most 12000 px a side and
+// 25 million pixels. The picker checks it again before it hands a file to the image decoder.
+var maxImageSide = 12000
+var maxImagePixels = 25000000
+function imageWithinBudget(item) {
+  if (!item || item.kind !== "image") return false
+  var w = item.width, h = item.height
+  return typeof w === "number" && typeof h === "number" && w >= 1 && h >= 1 && w <= maxImageSide && h <= maxImageSide && w * h <= maxImagePixels
+}
+function imageInfo(item) {
+  if (!item || item.kind !== "image" || !(item.width > 0) || !(item.height > 0)) return ""
+  return item.width + " x " + item.height
+}
+
 // The message for a helper answer that has nothing to save.
 function noneMessage(g) {
   if (!g) return "Could not read the selection"
   if (g.reason === "unchanged") return "Nothing new copied"
-  if (g.reason === "toolarge") return "Too large (1 MiB max)"
+  if (g.reason === "toolarge") return g.limit === "pixels" ? "Image too large (pixel limit)" : "Too large (1 MiB max)"
   if (g.reason === "sensitive") return "Sensitive content skipped"
   if (g.reason === "unsupported") return "Needs wl-clipboard 2.3 or newer"
   if (g.reason === "failed") return "Could not copy from that window"
@@ -321,7 +338,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imageInfo: imageInfo,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

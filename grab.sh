@@ -10,7 +10,7 @@
 #                             this only for window classes the owner listed.
 #
 #   OMAPEGUI-GRAB kind=text src=primary|clipboard|copied
-#   OMAPEGUI-GRAB kind=image src=clipboard|copied mime=<type> name=<hash>.<ext>
+#   OMAPEGUI-GRAB kind=image src=clipboard|copied mime=<type> name=<hash>.<ext> width=<px> height=<px>
 #   OMAPEGUI-GRAB kind=none reason=empty|unchanged|toolarge|changed|sensitive|unsupported|failed
 #
 # The plugin decides whether Ctrl+C may be sent at all (only classes the owner opted
@@ -115,6 +115,71 @@ none() { echo "OMAPEGUI-GRAB kind=none reason=$1"; exit 0; }
 
 sensitive_in() { grep -qix 'x-kde-passwordManagerHint' <<<"$1"; }
 
+# Pixel budget, checked from the image header BEFORE anything is staged, so a small file that
+# declares enormous dimensions (a decompression bomb) never reaches the shell's decoder.
+max_side=12000
+max_pixels=25000000
+none_pixels() { echo "OMAPEGUI-GRAB kind=none reason=toolarge limit=pixels"; exit 0; }
+# rd FILE OFFSET COUNT: those bytes as decimal numbers into R; fails if the file is shorter.
+R=()
+rd() {
+  R=($(od -An -v -tu1 -j "$2" -N "$3" "$1" 2>/dev/null))
+  (( ${#R[@]} == $3 ))
+}
+# image_dims FILE MIME: the declared width and height into img_w and img_h, or fail (closed).
+img_w=0
+img_h=0
+image_dims() {
+  local f=$1 mime=$2 pos=2 m len v
+  img_w=0; img_h=0
+  case $mime in
+    image/png)   # IHDR is the first chunk: type at 12-15, width 16-19, height 20-23 (big-endian)
+      rd "$f" 12 12 || return 1
+      (( R[0] == 73 && R[1] == 72 && R[2] == 68 && R[3] == 82 )) || return 1
+      img_w=$(( (R[4] << 24) | (R[5] << 16) | (R[6] << 8) | R[7] ))
+      img_h=$(( (R[8] << 24) | (R[9] << 16) | (R[10] << 8) | R[11] )) ;;
+    image/gif)   # logical screen width and height, 16-bit little-endian at 6-9
+      rd "$f" 6 4 || return 1
+      img_w=$(( R[0] | (R[1] << 8) )); img_h=$(( R[2] | (R[3] << 8) )) ;;
+    image/webp)
+      rd "$f" 12 4 || return 1
+      if (( R[0] == 86 && R[1] == 80 && R[2] == 56 && R[3] == 88 )); then          # VP8X
+        rd "$f" 24 6 || return 1
+        img_w=$(( (R[0] | (R[1] << 8) | (R[2] << 16)) + 1 )); img_h=$(( (R[3] | (R[4] << 8) | (R[5] << 16)) + 1 ))
+      elif (( R[0] == 86 && R[1] == 80 && R[2] == 56 && R[3] == 32 )); then        # VP8 (lossy)
+        rd "$f" 23 7 || return 1
+        (( R[0] == 157 && R[1] == 1 && R[2] == 42 )) || return 1
+        img_w=$(( (R[3] | (R[4] << 8)) & 16383 )); img_h=$(( (R[5] | (R[6] << 8)) & 16383 ))
+      elif (( R[0] == 86 && R[1] == 80 && R[2] == 56 && R[3] == 76 )); then        # VP8L (lossless)
+        rd "$f" 20 5 || return 1
+        (( R[0] == 47 )) || return 1
+        v=$(( R[1] | (R[2] << 8) | (R[3] << 16) | (R[4] << 24) ))
+        img_w=$(( (v & 16383) + 1 )); img_h=$(( ((v >> 14) & 16383) + 1 ))
+      else return 1; fi ;;
+    image/jpeg)  # walk the marker segments in the first 64 KiB up to a start-of-frame
+      rd "$f" 0 2 || return 1
+      (( R[0] == 255 && R[1] == 216 )) || return 1
+      while (( pos < 65536 )); do
+        rd "$f" "$pos" 4 || return 1
+        (( R[0] == 255 )) || return 1
+        m=${R[1]}
+        if (( m == 255 )); then pos=$((pos + 1)); continue; fi
+        if (( m == 1 || (m >= 208 && m <= 216) )); then pos=$((pos + 2)); continue; fi
+        (( m == 217 || m == 218 )) && return 1                        # end of image / scan before a frame header
+        len=$(( (R[2] << 8) | R[3] ))
+        (( len >= 2 )) || return 1
+        if (( m >= 192 && m <= 207 && m != 196 && m != 200 && m != 204 )); then
+          rd "$f" $((pos + 4)) 5 || return 1
+          img_h=$(( (R[1] << 8) | R[2] )); img_w=$(( (R[3] << 8) | R[4] ))
+          break
+        fi
+        pos=$((pos + 2 + len))
+      done ;;
+    *) return 1 ;;
+  esac
+  (( img_w >= 1 && img_h >= 1 ))
+}
+
 # stage_image FILE MIME: move a copy under its hash into the plugin's images folder.
 stage_image() {
   local src=$1 mime=$2 ext hash dir="$HOME/.local/state/omarchy/omapegui/images" base="$HOME/.local/state/omarchy"
@@ -122,12 +187,14 @@ stage_image() {
   [[ -d $base && ! -L $base && -d $dir && ! -L $dir && -O $dir && ! -L "$base/omapegui" ]] || return 1
   hash=$(sha256sum <"$src") || return 1
   hash=${hash%% *}
+  image_dims "$src" "$mime" || none empty
+  (( img_w > max_side || img_h > max_side || img_w * img_h > max_pixels )) && none_pixels
   local dest="$dir/$hash.$ext"
   if [[ -e $dest || -L $dest ]]; then [[ -f $dest && ! -L $dest ]] || return 1; fi
   staged=$(mktemp "$dir/.grab.XXXXXX") || { staged=""; return 1; }
   cp -- "$src" "$staged" && mv -fT -- "$staged" "$dest" || return 1
   staged=""
-  echo "OMAPEGUI-GRAB kind=image src=$srcname mime=$mime name=$hash.$ext"
+  echo "OMAPEGUI-GRAB kind=image src=$srcname mime=$mime name=$hash.$ext width=$img_w height=$img_h"
   exit 0
 }
 
