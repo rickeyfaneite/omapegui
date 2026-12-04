@@ -163,6 +163,20 @@ cat > "$T/bin/wl-paste" <<'S'
 W="$STUBDIR/wl"; primary=0; type=; watch=
 while [[ $# -gt 0 ]]; do case $1 in -p) primary=1 ;; -l) list=1 ;; --version) ver=1 ;; -t | --type) type=$2; shift ;; --watch) shift; watch=1; break ;; esac; shift; done
 if [[ ${ver:-0} == 1 ]]; then cat "$W/version" 2>/dev/null || echo "wl-paste (wl-clipboard) 2.3.0"; exit 0; fi
+if [[ $watch == 1 && $primary == 1 ]]; then
+  # PRIMARY watch: one event at start for the current selection (state nil when empty), more from pevents.
+  echo $$ >> "$W/pids"
+  cmd=("$@")
+  launch() { local k=$1 f=$2 st; st=$(cat "$W/pstate.$k" 2>/dev/null || cat "$W/pstate" 2>/dev/null || echo data); [[ $f == /dev/null ]] && st=nil
+    ( { [[ -f $W/pdelay.$k ]] && sleep "$(cat "$W/pdelay.$k")"; cat "$f"; } | CLIPBOARD_STATE=$st "${cmd[@]}" ) & echo $! >> "$W/pids"; }
+  if [[ ! -f $W/nopevent ]]; then if [[ -s $W/primary ]]; then launch 1 "$W/primary"; else launch 1 /dev/null; fi; fi
+  last=1
+  while true; do
+    n=$(wc -l < "$W/pevents" 2>/dev/null || echo 0); n=${n// /}
+    while (( n + 1 > last )); do last=$((last+1)); f=$W/primary; [[ -f $W/pfeed.$last ]] && f=$W/pfeed.$last; launch $last "$f"; done
+    sleep 0.03
+  done
+fi
 if [[ $watch == 1 ]]; then
   echo $$ >> "$W/pids"
   # a watcher that takes its time to stop once asked to (cleanup must wait for it)
@@ -253,7 +267,7 @@ reset_wl; head -c 2097152 /dev/zero | tr '\0' 'a' > "$W/primary"
 CAP=$(cat > "$T/capcheck.sh" <<'S'
 #!/bin/bash
 # a tmp wrapper that records the largest file the helper ever created in the runtime dir
-max=0; while true; do for f in "$XDG_RUNTIME_DIR"/omapegui-grab.*; do [[ -f $f ]] && { z=$(wc -c < "$f"); (( z > max )) && { max=$z; echo $max > "$STUBDIR/maxsize"; }; }; done; sleep 0.005; done
+max=0; while true; do for f in "$XDG_RUNTIME_DIR"/omapegui-grab.* "$XDG_RUNTIME_DIR"/omapegui-grab-ev.*/e.*/dat; do [[ -f $f ]] && { z=$(wc -c < "$f"); (( z > max )) && { max=$z; echo $max > "$STUBDIR/maxsize"; }; }; done; sleep 0.005; done
 S
 echo ok)
 bash "$T/capcheck.sh" & CAPPID=$!
@@ -283,11 +297,12 @@ chk "copy needs a window address" 2 "$P/grab.sh" copy
 chk "copy refuses a bad address" 2 "$P/grab.sh" copy notanaddress
 
 # images: staged under their hash, private, over the cap rejected
-reset_wl; printf 'image/png\n' > "$W/types"; printf 'PNGBYTES' > "$W/clip.image_png"; echo x > "$W/events"; printf 'PNGBYTES2' > "$W/after.image"
-out=$("$P/grab.sh" copy 0xAAAA); name=$(printf PNGBYTES2 | sha256sum | cut -d' ' -f1).png
-[[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" && $(cat "$S/images/$name") == PNGBYTES2 ]] && ok "an image on the clipboard is saved under its hash" || { bad "image grab"; echo "$out"; }
+png() { printf '\x89PNG\r\n\x1a\n%s' "${1:-}"; }
+reset_wl; printf 'image/png\n' > "$W/types"; png PNGBYTES > "$W/clip.image_png"; echo x > "$W/events"; png PNGBYTES2 > "$W/after.image"
+out=$("$P/grab.sh" copy 0xAAAA); name=$(png PNGBYTES2 | sha256sum | cut -d' ' -f1).png
+[[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" ]] && cmp -s <(png PNGBYTES2) "$S/images/$name" && ok "an image on the clipboard is saved under its hash" || { bad "image grab"; echo "$out"; }
 [[ $(stat -c %a "$S/images/$name" 2>/dev/null || stat -f %Lp "$S/images/$name") == 600 ]] && ok "image file is private (0600)" || bad "image mode"
-reset_wl; printf 'image/png\n' > "$W/types"; head -c 9437184 /dev/zero > "$W/clip.image_png"; echo x > "$W/events"; touch "$W/after.types"; printf 'image/png\n' > "$W/after.types"; cp "$W/clip.image_png" "$W/after.image"
+reset_wl; printf 'image/png\n' > "$W/types"; { png; head -c 9437184 /dev/zero; } > "$W/clip.image_png"; echo x > "$W/events"; touch "$W/after.types"; printf 'image/png\n' > "$W/after.types"; cp "$W/clip.image_png" "$W/after.image"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=toolarge" ]] && ok "a 9 MiB image -> Too large" || { bad "image toolarge"; echo "$out"; }
 [[ $(leftover) == 0 ]] && ok "no temp files left after copy mode" || bad "temp left after copy"
 chk "bad mode refused" 2 "$P/grab.sh" nonsense
@@ -299,26 +314,35 @@ reads() { [[ -f $W/read.log ]] && wc -l < "$W/read.log" | tr -d ' ' || echo 0; }
 # (a) an ordinary selection still comes through, and is listed before it is read
 reset_wl; printf 'highlighted' > "$W/primary"
 out=$("$P/grab.sh" primary); [[ $out == $'OMAPEGUI-GRAB kind=text src=primary\nhighlighted' ]] && ok "ordinary PRIMARY text still works" || { bad "ordinary primary"; echo "$out"; }
-[[ $(grep -c 'primary=1' "$W/list.log") == 2 ]] && ok "PRIMARY types are listed before and after the one read" || bad "primary listing count: $(cat "$W/list.log")"
-# (b) the hint in PRIMARY: refused before any read
-reset_wl; printf 'hunter2' > "$W/primary"; printf 'text/plain\n%s\n' "$HINT" > "$W/primary.types"
-out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "hint in PRIMARY -> reason=sensitive" || { bad "primary hint"; echo "$out"; }
-[[ $(reads) == 0 ]] && ok "PRIMARY with the hint: the content was never read" || bad "content was read"
-[[ $(leftover) == 0 ]] && ok "PRIMARY with the hint: no temp file left" || bad "temp left"
 # (b) the hint in the clipboard (copy mode)
 reset_wl; n0=$(nimg); printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'hunter2' > "$W/after"; printf 'text/plain\n%s\n' "$HINT" > "$W/after.types"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "hint in the clipboard -> reason=sensitive" || { bad "clipboard hint"; echo "$out"; }
 [[ $(reads) == 0 && $(leftover) == 0 ]] && ok "clipboard with the hint: nothing read through wl-paste, no temp file left" || bad "clipboard hint leftovers"
 # (e) a sensitive image: nothing in the images folder
-reset_wl; printf 'image/png\n' > "$W/types"; printf 'PNGBYTES' > "$W/clip.image_png"; printf 'SECRETPNG' > "$W/after.image"; printf 'image/png\n%s\n' "$HINT" > "$W/after.types"
+reset_wl; printf 'image/png\n' > "$W/types"; printf 'PNGBYTES' > "$W/clip.image_png"; png SECRETPNG > "$W/after.image"; printf 'image/png\n%s\n' "$HINT" > "$W/after.types"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" && $(nimg) == $n0 ]] && ok "a sensitive image is refused and nothing is written to the images folder" || { bad "sensitive image"; echo "$out"; }
 [[ $(leftover) == 0 ]] && ok "sensitive image: no temp file left" || bad "temp left (image)"
-# (c) the offer turns sensitive between the listing and the read
-reset_wl; printf 'highlighted' > "$W/primary"; printf 'text/plain\n' > "$W/primary.types.1"; printf 'text/plain\n%s\n' "$HINT" > "$W/primary.types.2"
-out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "PRIMARY turned sensitive during the read -> refused" || { bad "primary flip"; echo "$out"; }
-reset_wl; printf 'highlighted' > "$W/primary"; printf 'text/plain\n' > "$W/primary.types.1"; printf 'text/plain\nimage/png\n' > "$W/primary.types.2"
-out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "PRIMARY offer changed during the read -> changed" || { bad "primary changed"; echo "$out"; }
-[[ $(leftover) == 0 ]] && ok "no temp file left after a discarded PRIMARY read" || bad "temp left (primary flip)"
+# (c) PRIMARY is bound to its own event: no listing, no separate read
+reset_wl; printf 'highlighted' > "$W/primary"
+out=$("$P/grab.sh" primary); [[ $out == $'OMAPEGUI-GRAB kind=text src=primary\nhighlighted' ]] && ok "PRIMARY: the event's own data is returned" || { bad "primary event"; echo "$out"; }
+[[ ! -f $W/list.log && $(reads) == 0 ]] && ok "PRIMARY: no separate type listing and no separate read" || bad "PRIMARY did a separate listing or read"
+reset_wl; printf 'hunter2' > "$W/primary"; printf 'sensitive' > "$W/pstate"
+out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "PRIMARY event with CLIPBOARD_STATE=sensitive -> reason=sensitive" || { bad "primary sensitive"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "PRIMARY sensitive: no temp file left" || bad "temp left (primary sensitive)"
+for st in nil clear; do
+  reset_wl; printf 'x' > "$W/primary"; printf '%s' "$st" > "$W/pstate"
+  out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "PRIMARY event with state $st -> empty" || { bad "primary $st"; echo "$out"; }
+done
+reset_wl; : > "$W/primary"
+out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "nothing selected in PRIMARY -> empty" || { bad "primary nothing"; echo "$out"; }
+reset_wl; printf 'x' > "$W/primary"; touch "$W/nopevent"
+out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "no PRIMARY event at all -> empty" || { bad "primary no event"; echo "$out"; }
+reset_wl; printf 'first' > "$W/primary"; echo 0.8 > "$W/pdelay.1"; printf 'second' > "$W/pfeed.2"
+( sleep 0.4; echo x >> "$W/pevents" ) & out=$("$P/grab.sh" primary); wait
+[[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "a second PRIMARY event before the verdict was read -> changed" || { bad "primary second event"; echo "$out"; }
+[[ $(leftover) == 0 ]] && ok "no temp file or folder left after two PRIMARY events" || bad "temp left (primary two)"
+reset_wl; printf 'bin\000ary' > "$W/primary"
+out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "binary data in PRIMARY is not text -> empty" || { bad "primary binary"; echo "$out"; }
 reset_wl; printf 'text/plain\n' > "$W/types"; printf 'old' > "$W/clip.text"; printf 'pw' > "$W/after"; printf 'text/plain\n' > "$W/after.types"
 printf 'text/plain\n' > "$W/types.h1"; printf 'text/plain\n%s\n' "$HINT" > "$W/types.h2"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=sensitive" ]] && ok "copy: offer turned sensitive during the handler's read -> refused" || { bad "copy flip"; echo "$out"; }
@@ -348,7 +372,7 @@ echo "---- grab.sh: deadlines and termination leave nothing behind"
 alive() { local p; for p in $(cat "$W/pids" 2>/dev/null); do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
 settle_check() { sleep 0.6; if alive; then bad "$1: a child survived"; else ok "$1: no watcher or child survives"; fi; [[ $(ls "$XDG_RUNTIME_DIR" | grep -c omapegui-grab) == 0 ]] && ok "$1: no temp file remains" || bad "$1: temp file left"; }
 # 1. TERM in the middle of a slow primary transfer
-reset_wl; : > "$W/pids"; touch "$W/slow"; printf 'x' > "$W/primary"
+reset_wl; : > "$W/pids"; echo 30 > "$W/pdelay.1"; printf 'x' > "$W/primary"
 "$P/grab.sh" primary >/dev/null 2>&1 & gp=$!; sleep 0.8; kill -TERM $gp; wait $gp 2>/dev/null
 settle_check "TERM during a slow transfer"
 # 2. TERM while hyprctl is blocked (copy mode)
@@ -361,7 +385,7 @@ reset_wl; : > "$W/pids"; printf 'image/png\n' > "$W/types"; printf 'PNG' > "$W/c
 grep -qc . "$W/pids" && ok "the watcher was running when the signal came ($(wc -l < "$W/pids" | tr -d ' ') recorded)" || bad "watcher never started"
 settle_check "TERM with the watcher running"
 # 4. no signal at all: the inner deadline ends the helper by itself
-reset_wl; : > "$W/pids"; touch "$W/slow"; printf 'x' > "$W/primary"
+reset_wl; : > "$W/pids"; echo 30 > "$W/pdelay.1"; printf 'x' > "$W/primary"
 start=$(date +%s); OMAPEGUI_GRAB_DEADLINE=1 "$P/grab.sh" primary >/dev/null 2>&1 & gp=$!
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 $gp 2>/dev/null || break; sleep 0.25; done
 kill -0 $gp 2>/dev/null && { bad "the helper did not end by itself"; kill -9 $gp; } || ok "the inner deadline ended the helper by itself ($(( $(date +%s) - start )) s)"
@@ -378,14 +402,31 @@ rm -f "$W/stubborn"
 
 echo "---- grab.sh: offers, pairing, version gate, slow transfers"
 setcopy() { reset_wl; printf '%s\n' "$1" > "$W/types"; printf '%s\n' "$1" > "$W/after.types"; printf 'old' > "$W/clip.text"; }
-# browser-style offer: text/html first, then image/png, no text/plain -> the image wins
-setcopy $'text/html\nimage/png'; printf '<img src=x>' > "$W/clip.text_html"; printf 'PNGBYTES' > "$W/clip.image_png"; printf 'BROWSERPNG' > "$W/after.image"
-out=$("$P/grab.sh" copy 0xAAAA); name=$(printf BROWSERPNG | sha256sum | cut -d' ' -f1).png
-[[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" && $(cat "$S/images/$name") == BROWSERPNG ]] && ok "browser offer (text/html + image/png): the PNG is saved, not the HTML" || { bad "browser offer"; echo "$out"; }
+# browser-style offer: text/html next to image/png has no plain text and mixes text with an image -> empty
+setcopy $'text/html\nimage/png'; printf '<img src=x>' > "$W/clip.text_html"; png BROWSERPNG > "$W/clip.image_png"; png BROWSERPNG > "$W/after.image"
+n0=$(nimg); out=$("$P/grab.sh" copy 0xAAAA)
+[[ $out == "OMAPEGUI-GRAB kind=none reason=empty" && $(nimg) == $n0 ]] && ok "browser offer (text/html + image/png): refused, nothing staged" || { bad "browser offer"; echo "$out"; }
 # screenshot-style offer: image/png only
-setcopy 'image/png'; printf 'SHOTPNG' > "$W/after.image"
-out=$("$P/grab.sh" copy 0xAAAA); name=$(printf SHOTPNG | sha256sum | cut -d' ' -f1).png
+setcopy 'image/png'; png SHOTPNG > "$W/after.image"
+out=$("$P/grab.sh" copy 0xAAAA); name=$(png SHOTPNG | sha256sum | cut -d' ' -f1).png
 [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=image/png name=$name" ]] && ok "screenshot offer (image/png only): saved" || { bad "screenshot offer"; echo "$out"; }
+# every allowed format with matching magic bytes is accepted
+for spec in "image/jpeg:jpg:$(printf '\xff\xd8\xff\xe0JFIF')" "image/gif:gif:GIF89a-data" "image/gif:gif:GIF87a-data" "image/webp:webp:RIFF1234WEBPVP8 "; do
+  mime=${spec%%:*}; rest=${spec#*:}; ext=${rest%%:*}; body=${rest#*:}
+  setcopy "$mime"; printf '%s' "$body" > "$W/clip.${mime//\//_}"
+  out=$("$P/grab.sh" copy 0xAAAA); name=$(printf '%s' "$body" | sha256sum | cut -d' ' -f1).$ext
+  [[ $out == "OMAPEGUI-GRAB kind=image src=clipboard mime=$mime name=$name" ]] && ok "$mime with matching magic bytes ($body): saved" || { bad "$mime magic"; echo "$out"; }
+done
+# a payload that is not what the offer claims is refused
+setcopy 'image/png'; printf 'GIF89a-not-a-png' > "$W/clip.image_png"; printf 'GIF89a-not-a-png' > "$W/after.image"
+n0=$(nimg); out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" && $(nimg) == $n0 ]] && ok "image/png offer with GIF bytes: refused (changed), nothing staged" || { bad "magic mismatch"; echo "$out"; }
+setcopy 'image/jpeg'; png NOTJPEG > "$W/clip.image_jpeg"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "image/jpeg offer with PNG bytes: refused" || { bad "magic mismatch 2"; echo "$out"; }
+setcopy 'image/webp'; printf 'RIFF1234WAVEfmt ' > "$W/clip.image_webp"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=changed" ]] && ok "image/webp offer with RIFF/WAVE bytes: refused" || { bad "magic mismatch 3"; echo "$out"; }
+# an offer whose first type is not an allowed image type is not read as an image
+setcopy $'application/x-foo\nimage/png'; png X > "$W/clip.image_png"; printf 'foo' > "$W/clip.application_x-foo"
+out=$("$P/grab.sh" copy 0xAAAA); [[ $out == "OMAPEGUI-GRAB kind=none reason=empty" ]] && ok "first offered type not an image: refused" || { bad "first type"; echo "$out"; }
 # file manager: uri-list and plain text: text wins
 setcopy $'text/uri-list\ntext/plain\nx-special/gnome-copied-files'; printf 'file:///home/a/b.txt' > "$W/after"
 out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nfile:///home/a/b.txt' ]] && ok "file-manager offer: the text is used" || { bad "file manager offer"; echo "$out"; }
@@ -425,7 +466,7 @@ for v in "wl-paste (wl-clipboard) 2.3.0" "wl-paste 2.10.1" "wl-paste 3.0.0"; do
   out=$("$P/grab.sh" copy 0xAAAA); [[ $out == $'OMAPEGUI-GRAB kind=text src=clipboard\nnew' ]] && ok "version [$v] -> copy mode works" || { bad "version [$v]"; echo "$out"; }
 done
 setcopy 'text/plain'; printf '%s\n' "wl-paste 2.2.1" > "$W/version"; printf 'highlighted' > "$W/primary"
-out=$("$P/grab.sh" primary); [[ $out == $'OMAPEGUI-GRAB kind=text src=primary\nhighlighted' ]] && ok "PRIMARY needs no particular version" || { bad "primary on old version"; echo "$out"; }
+out=$("$P/grab.sh" primary); [[ $out == "OMAPEGUI-GRAB kind=none reason=unsupported" && $(reads) == 0 ]] && ok "PRIMARY on wl-clipboard 2.2.1 -> unsupported, nothing read" || { bad "primary on old version"; echo "$out"; }
 
 # a slow transfer (about 2 s) is waited for, not reported as nothing new
 setcopy 'text/plain'; touch "$W/concurrent"; printf 'a slow selection' > "$W/feed.1"; echo 2 > "$W/delay.1"

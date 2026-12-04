@@ -23,18 +23,20 @@
 # (the plugin removes it again if the user cancels). Nothing is ever put on the
 # clipboard here.
 #
-# Copy mode needs wl-clipboard 2.3 or newer (older releases report CLIPBOARD_STATE=data even
-# for a hinted offer); on older or unparseable versions it answers reason=unsupported and
-# reads nothing. PRIMARY has no event, so it relies on its own list, read once, list again
-# protection plus the same hint check, and needs no particular version.
+# Both modes need wl-clipboard 2.3 or newer (older releases report CLIPBOARD_STATE=data even
+# for a hinted offer); on older or unparseable versions the answer is reason=unsupported and
+# nothing is read.
 #
-# Sensitivity: a selection that offers the x-kde-passwordManagerHint type (what password
-# managers set, and what stock Omarchy's capture.sh honours through CLIPBOARD_STATE) is
-# never read at all: the offered types are listed first and the answer is reason=sensitive.
-# Copy mode does not count events and read separately: a wl-paste --watch handler takes
-# the data from the very selection that fired the event (only when CLIPBOARD_STATE is
-# data), lists the offered types before and after the read, and discards the event if
-# they differ or turn sensitive. PRIMARY has no event, so it lists, reads once, lists again.
+# Every read is bound to the offer that produced it. A wl-paste --watch handler gets the
+# data on its own stdin and CLIPBOARD_STATE describing that same offer (data, sensitive,
+# clear, nil); only "data" takes anything. PRIMARY runs the watcher with -p and takes the
+# FIRST event (the one wl-paste fires for the current selection when it starts); copy mode
+# takes the first event after Ctrl+C. There is never a separate listing-then-read for
+# PRIMARY. An image is accepted only when the event's own stdin is one: the offer has no
+# text type at all, its first type is an allowed image type, and the payload's magic bytes
+# match that type. Offers that mix text and an image without plain text (a browser's
+# text/html plus image/png) answer reason=empty; the image is still in the History tab.
+#
 set -u
 umask 077
 mode=${1:-}
@@ -44,7 +46,7 @@ case $mode in primary | copy) ;; *) exit 2 ;; esac
 
 text_limit=1048576    # 1 MiB: the largest text clip the plugin saves
 image_limit=8388608   # 8 MiB
-if [[ $mode == primary ]]; then deadline=${OMAPEGUI_GRAB_DEADLINE:-4}; else deadline=${OMAPEGUI_GRAB_DEADLINE:-6}; fi
+if [[ $mode == primary ]]; then deadline=${OMAPEGUI_GRAB_DEADLINE:-5}; else deadline=${OMAPEGUI_GRAB_DEADLINE:-6}; fi
 runtime=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
 tmp=""
 aux=""
@@ -107,52 +109,6 @@ capture_to() { local out=$1; shift; "$@" >"$out" 2>/dev/null & local p=$!; bg+=(
 none() { echo "OMAPEGUI-GRAB kind=none reason=$1"; exit 0; }
 
 sensitive_in() { grep -qix 'x-kde-passwordManagerHint' <<<"$1"; }
-text_in() { grep -qi '^text/plain\|^UTF8_STRING$\|^STRING$' <<<"$1"; }
-
-# list_types [-p]: the offered types into $types, never any content. 1 if there is no selection.
-types=""
-list_types() {
-  capture_to "$aux" timeout 3 wl-paste "$@" -l || return 1
-  types=$(<"$aux")
-}
-
-size=0
-# read_capped LIMIT ARGS...: wl-paste into $tmp, at most LIMIT+1 bytes, under a deadline.
-# Returns 0 with $size set; 1 if wl-paste failed or timed out.
-read_capped() {
-  local limit=$1 st
-  shift
-  ( timeout 3 wl-paste "$@" 2>/dev/null | head -c $((limit + 1)) >"$tmp"; exit "${PIPESTATUS[0]}" ) &
-  local p=$!
-  bg+=($p)
-  wait $p
-  st=$?
-  forget $p
-  size=$(wc -c <"$tmp") || return 1
-  # Over the limit counts as an answer whatever wl-paste said about the closed pipe.
-  (( size > limit )) && return 0
-  (( st == 0 || st == 141 )) || return 1
-  return 0
-}
-
-# PRIMARY text: list the types (sensitive -> refuse before any read), read once under
-# the cap, list again; a different or sensitive offer afterwards discards the read.
-emit_primary() {
-  local before
-  list_types -p || return 1
-  sensitive_in "$types" && none sensitive
-  before=$types
-  read_capped $text_limit -p --no-newline --type text || return 1
-  list_types -p || none changed
-  sensitive_in "$types" && none sensitive
-  [[ $types == "$before" ]] || none changed
-  (( size > text_limit )) && none toolarge
-  (( size > 0 )) || return 1
-  grep -q '[^[:space:]]' "$tmp" || return 1
-  echo "OMAPEGUI-GRAB kind=text src=primary"
-  cat "$tmp"
-  exit 0
-}
 
 # stage_image FILE MIME: move a copy under its hash into the plugin's images folder.
 stage_image() {
@@ -170,23 +126,7 @@ stage_image() {
   exit 0
 }
 
-if [[ $mode == primary ]]; then
-  emit_primary
-  none empty
-fi
-
-# ---- copy mode: Ctrl+C to the inspected window only
-focus_is_target() {
-  local cur
-  capture_to "$aux" hyprctl -j activewindow
-  cur=$(sed -n 's/.*"address": *"\(0x[0-9a-fA-F]*\)".*/\1/p' "$aux" | head -n 1)
-  [[ -n $cur ]] || return 1
-  [[ $(printf %s "$cur" | tr 'A-F' 'a-f') == "$(printf %s "$addr" | tr 'A-F' 'a-f')" ]]
-}
-
-focus_is_target || none changed
-
-# wl-clipboard 2.3 or newer, or copy mode reads nothing at all.
+# wl-clipboard 2.3 or newer, or nothing is read at all.
 wl_version_ok() {
   local v major minor
   capture_to "$aux" timeout 3 wl-paste --version || return 1
@@ -197,81 +137,117 @@ wl_version_ok() {
 }
 wl_version_ok || none unsupported
 
-focus_is_target || none changed
+# ---- the keystroke path asks first that the target still has focus
+focus_is_target() {
+  local cur
+  capture_to "$aux" hyprctl -j activewindow
+  cur=$(sed -n 's/.*"address": *"\(0x[0-9a-fA-F]*\)".*/\1/p' "$aux" | head -n 1)
+  [[ -n $cur ]] || return 1
+  [[ $(printf %s "$cur" | tr 'A-F' 'a-f') == "$(printf %s "$addr" | tr 'A-F' 'a-f')" ]]
+}
+[[ $mode == copy ]] && { focus_is_target || none changed; }
 
 # Each selection event runs this handler, in its own private folder $d/<id> (the id is
 # unique per handler), so a verdict is never paired with another event's data. "started"
 # gets the id first, "log" gets "<verdict> <id>" last. Only CLIPBOARD_STATE=data takes
-# data; the offered types are listed before and after. Text (or no image) is the event's
-# own stdin; an image-only offer (browsers add text/html next to image/png) is read
-# explicitly by type, bracketed by the same two listings.
+# data, and the data is the handler's own stdin: nothing is read separately.
+#   primary: text only (a NUL byte in it means it was not text).
+#   clipboard: text when plain text is offered (wl-paste then delivers plain text); an
+#   image only when no text type is offered at all, the first offered type is an allowed
+#   image type, and the payload's magic bytes match it (a mismatch is "changed"). The
+#   offered types are listed before and after, and a hint in either is "sensitive".
 handler='
-d=$1 tl=$2 il=$3
+d=$1 tl=$2 il=$3 src=$4
 e=$(mktemp -d "$d/e.XXXXXX") || exit 1
 id=${e##*/}
 echo "$id" >>"$d/started"
 st=${CLIPBOARD_STATE:-nil}
 hint() { printf %s "$1" | grep -qix x-kde-passwordManagerHint; }
-if [ "$st" = data ]; then
+if [ "$st" = data ] && [ "$src" = primary ]; then
+  timeout 3 head -c $((tl + 1)) >"$e/dat"
+  if [ "$(tr -d "\\000" <"$e/dat" | wc -c)" -ne "$(wc -c <"$e/dat")" ]; then st=empty
+  else echo text >"$e/kind"; fi
+elif [ "$st" = data ]; then
   t1=$(timeout 3 wl-paste -l 2>/dev/null)
   mime=
   if hint "$t1"; then st=sensitive
   elif printf %s "$t1" | grep -qi "^text/plain\|^UTF8_STRING\$\|^STRING\$"; then
     timeout 3 head -c $((tl + 1)) >"$e/dat"
+    echo text >"$e/kind"
+  elif printf %s "$t1" | grep -qi "^text/\|^UTF8_STRING\$\|^STRING\$"; then st=empty
   else
-    for m in image/png image/jpeg image/webp image/gif; do
-      printf %s "$t1" | grep -qx "$m" && { mime=$m; break; }
-    done
+    first=$(printf %s "$t1" | head -n 1)
+    case $first in image/png | image/jpeg | image/webp | image/gif) mime=$first ;; *) st=empty ;; esac
     if [ -n "$mime" ]; then
-      timeout 3 wl-paste --type "$mime" 2>/dev/null | timeout 3 head -c $((il + 1)) >"$e/dat"
-    else st=empty; fi
+      timeout 3 head -c $((il + 1)) >"$e/dat"
+      h=$(head -c 12 "$e/dat" | od -An -tx1 | tr -d " \n")
+      ok=
+      case $mime in
+        image/png) case $h in 89504e470d0a1a0a*) ok=1 ;; esac ;;
+        image/jpeg) case $h in ffd8ff*) ok=1 ;; esac ;;
+        image/gif) case $h in 474946383761* | 474946383961*) ok=1 ;; esac ;;
+        image/webp) [ "$(printf %s "$h" | cut -c1-8)" = 52494646 ] && [ "$(printf %s "$h" | cut -c17-24)" = 57454250 ] && ok=1 ;;
+      esac
+      if [ -n "$ok" ]; then echo "$mime" >"$e/kind"; else st=changed; fi
+    fi
   fi
   if [ "$st" = data ]; then
     t2=$(timeout 3 wl-paste -l 2>/dev/null)
     if hint "$t2"; then st=sensitive
-    elif [ "$t1" != "$t2" ]; then st=changed
-    else
-      printf %s "$t1" >"$e/types"
-      [ -n "$mime" ] && printf %s "$mime" >"$e/mime"
-    fi
+    elif [ "$t1" != "$t2" ]; then st=changed; fi
   fi
 fi
-[ "$st" = data ] || rm -f "$e/dat"
+[ "$st" = data ] || rm -f "$e/dat" "$e/kind"
 echo "$st $id" >>"$d/log"
 '
 ev=$(mktemp -d "${runtime%/}/omapegui-grab-ev.XXXXXX") || exit 1
 : >"$ev/started"; : >"$ev/log"
-( exec wl-paste --no-newline --watch sh -c "$handler" sh "$ev" $text_limit $image_limit ) >/dev/null 2>&1 &
+pflag=()
+[[ $mode == primary ]] && pflag=(-p)
+( exec wl-paste ${pflag[@]+"${pflag[@]}"} --watch sh -c "$handler" sh "$ev" $text_limit $image_limit "$mode" ) >/dev/null 2>&1 &
 watcher=$!
 bg+=($watcher)
-# An initial event fires at once if the clipboard has a selection: wait until its handler
-# has started, so it counts as the old content and only later events count as new.
-capture_to "$aux" timeout 2 wl-paste -l
-if [[ -s $aux ]]; then
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do [[ -s $ev/started ]] && break; nap 0.05; done
-else
-  nap 0.15
-fi
-base=$(wc -l <"$ev/started" | tr -d ' ')
 
-# Immediately before sending: the same window must still have focus.
-focus_is_target || none changed
-run_bg hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"down\", window = \"address:$addr\" })" >/dev/null 2>&1
-nap 0.05
-run_bg hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"up\", window = \"address:$addr\" })" >/dev/null 2>&1
-
-# A new event is one whose handler started after the old ones. Then give its verdict time
-# (a big image can take a while), inside the helper's own deadline.
 n_started=0
-for _ in $(seq 1 20); do
+if [[ $mode == primary ]]; then
+  # The watcher fires once at start for the current selection: that first event is the answer.
+  for _ in $(seq 1 20); do
+    n_started=$(wc -l <"$ev/started" | tr -d ' ')
+    (( n_started > 0 )) && break
+    nap 0.05
+  done
+  (( n_started > 0 )) || none empty
+  id=$(head -n 1 "$ev/started")
+else
+  # An initial event fires at once if the clipboard has a selection: wait until its handler
+  # has started, so it counts as the old content and only later events count as new.
+  capture_to "$aux" timeout 2 wl-paste -l
+  if [[ -s $aux ]]; then
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do [[ -s $ev/started ]] && break; nap 0.05; done
+  else
+    nap 0.15
+  fi
+  base=$(wc -l <"$ev/started" | tr -d ' ')
+
+  # Immediately before sending: the same window must still have focus.
+  focus_is_target || none changed
+  run_bg hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"down\", window = \"address:$addr\" })" >/dev/null 2>&1
   nap 0.05
-  n_started=$(wc -l <"$ev/started" | tr -d ' ')
-  (( n_started > base )) && break
-done
-(( n_started > base )) || none unchanged
-nap 0.15   # a burst of events: let the later handlers register, then take the newest
-id=$(tail -n 1 "$ev/started")
+  run_bg hyprctl dispatch "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"C\", state = \"up\", window = \"address:$addr\" })" >/dev/null 2>&1
+
+  # A new event is one whose handler started after the old ones.
+  for _ in $(seq 1 20); do
+    nap 0.05
+    n_started=$(wc -l <"$ev/started" | tr -d ' ')
+    (( n_started > base )) && break
+  done
+  (( n_started > base )) || none unchanged
+  nap 0.15   # a burst of events: let the later handlers register, then take the newest
+  id=$(tail -n 1 "$ev/started")
+fi
 [[ $id =~ ^e\.[A-Za-z0-9]{6}$ ]] || none changed
+
+# Its verdict (a big image can take a while), inside the helper's own deadline.
 st=""
 for _ in $(seq 1 60); do
   st=$(awk -v id="$id" '$2 == id { print $1; exit }' "$ev/log")
@@ -279,8 +255,13 @@ for _ in $(seq 1 60); do
   nap 0.05
 done
 [[ -n $st ]] || none changed
-# Another event began since: this verdict is not about the current selection.
-[[ $(tail -n 1 "$ev/started") == "$id" ]] || none changed
+# PRIMARY: a second event began, so this is no longer the selection that was asked about.
+# Copy: another event began since this verdict's event.
+if [[ $mode == primary ]]; then
+  (( $(wc -l <"$ev/started") == 1 )) || none changed
+else
+  [[ $(tail -n 1 "$ev/started") == "$id" ]] || none changed
+fi
 case $st in
   data) ;;
   sensitive) none sensitive ;;
@@ -288,21 +269,18 @@ case $st in
   *) none empty ;;
 esac
 dat="$ev/$id/dat"
-[[ -f $dat && ! -L $dat && -f "$ev/$id/types" && ! -L "$ev/$id/types" ]] || none changed
-etypes=$(<"$ev/$id/types")
-sensitive_in "$etypes" && none sensitive
+[[ -f $dat && ! -L $dat && -f "$ev/$id/kind" && ! -L "$ev/$id/kind" ]] || none changed
+kind=$(<"$ev/$id/kind")
 size=$(wc -c <"$dat")
-if [[ -f "$ev/$id/mime" ]]; then
-  mime=$(<"$ev/$id/mime")
-  (( size > image_limit )) && none toolarge
+if [[ $kind == text ]]; then
+  (( size > text_limit )) && none toolarge
   (( size > 0 )) || none empty
-  stage_image "$dat" "$mime" || none empty
-  none empty
+  grep -q '[^[:space:]]' "$dat" || none empty
+  if [[ $mode == primary ]]; then echo "OMAPEGUI-GRAB kind=text src=primary"; else echo "OMAPEGUI-GRAB kind=text src=clipboard"; fi
+  cat "$dat"
+  exit 0
 fi
-text_in "$etypes" || none empty
-(( size > text_limit )) && none toolarge
+(( size > image_limit )) && none toolarge
 (( size > 0 )) || none empty
-grep -q '[^[:space:]]' "$dat" || none empty
-echo "OMAPEGUI-GRAB kind=text src=clipboard"
-cat "$dat"
-exit 0
+stage_image "$dat" "$kind" || none empty
+none empty
