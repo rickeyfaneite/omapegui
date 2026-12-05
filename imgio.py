@@ -183,7 +183,9 @@ def do_save(src, name):
     die(0 if ok else 1)
 
 
-PREVIEW_KEEP = 64
+PREVIEW_MAX_AGE = 24 * 3600
+PREVIEW_MAX_FILES = 1000
+PREVIEW_MAX_BYTES = 256 * 1024 * 1024
 PREVIEW_EXT = {"png": "png", "jpg": "jpg", "jpeg": "jpg", "webp": "webp"}
 
 
@@ -191,7 +193,7 @@ def do_preview(src):
     """Copy a stock history image into the plugin's private preview cache and print the copy's path.
     Only PNG, JPEG and WebP are copied (a GIF never is). The bytes come from the one descriptor the source was
     opened with, signature-checked and limited by the bytes actually read; the copy is named by its content
-    hash, written 0600 in a 0700 folder, and old entries beyond PREVIEW_KEEP are removed."""
+    hash, written 0600 in a 0700 folder; copies unused for a day, and the oldest beyond 1000 files or 256 MiB, are removed."""
     home = os.environ.get("HOME", "")
     prefix = os.path.join(home, ".local", "state", "omarchy", "clipboard-images") + "/"
     if not src.startswith(prefix):
@@ -276,8 +278,12 @@ def do_preview(src):
     die(0)
 
 
-def prune_previews(cfd, keep_name):
-    """Keep the newest PREVIEW_KEEP copies (and the one just made); remove the rest and any stray temp file."""
+def prune_previews(cfd, keep_name, now=None, max_age=PREVIEW_MAX_AGE, max_files=PREVIEW_MAX_FILES,
+                   max_bytes=PREVIEW_MAX_BYTES):
+    """Remove copies not used for max_age seconds (a copy that is shown again is touched, so the panel keeps
+    what it still shows), any stray temp file, and anything that is not a regular file. Then, if the folder is
+    still over max_files or max_bytes, remove the oldest first. The copy just made is never removed."""
+    now = time.time() if now is None else now
     try:
         items = []
         for e in os.scandir(cfd):
@@ -285,21 +291,33 @@ def prune_previews(cfd, keep_name):
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
-            items.append((st.st_mtime, e.name, stat.S_ISREG(st.st_mode)))
-        items.sort(reverse=True)
-        kept = 0
-        for mtime, nm, isreg in items:
-            stray = nm.startswith(".pv.") and time.time() - mtime > 120
-            if nm == keep_name:
-                kept += 1
+            if e.name == keep_name:
+                items.append((st.st_mtime, e.name, st.st_size))
                 continue
-            if stray or not isreg or kept >= PREVIEW_KEEP:
+            if (not stat.S_ISREG(st.st_mode) or (e.name.startswith(".pv.") and now - st.st_mtime > 120)
+                    or now - st.st_mtime > max_age):
                 try:
-                    os.unlink(nm, dir_fd=cfd)
+                    os.unlink(e.name, dir_fd=cfd)
                 except OSError:
                     pass
-            else:
-                kept += 1
+                continue
+            if e.name.startswith(".pv."):
+                continue
+            items.append((st.st_mtime, e.name, st.st_size))
+        items.sort()
+        count = len(items)
+        total = sum(i[2] for i in items)
+        for mtime, nm, size in items:
+            if count <= max_files and total <= max_bytes:
+                break
+            if nm == keep_name:
+                continue
+            try:
+                os.unlink(nm, dir_fd=cfd)
+            except OSError:
+                continue
+            count -= 1
+            total -= size
     except OSError:
         pass
 

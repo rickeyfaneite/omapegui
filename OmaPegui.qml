@@ -234,6 +234,7 @@ Item {
     // The rebuild above ran before the panel counted as open, so start the probes now.
     root.startProbe()
     root.startCopy()
+    root.verifyCopies()
     list.contentX = -list.leftMargin
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -312,6 +313,17 @@ Item {
   function runGrab(done) {
     if (root.pickOpen || root.opened) { done(); return }
     if (!root.catsWritable) { root.openPicker(null, "Saved clips are read-only"); done(); return }
+    // The save is built from the categories as they are on disk now, not from the last time the panel opened
+    // (a hand edit would be lost). Writes are off until that read answers; a failed read refuses the save.
+    root.reloadCats(function(state) {
+      var gate = Grab.freshReadGate(state)
+      if (!gate.go) { if (!root.pickOpen && !root.opened) root.openPicker(null, gate.message); done(); return }
+      if (root.pickOpen || root.opened) { done(); return }
+      root.runGrabRead(done)
+    })
+  }
+
+  function runGrabRead(done) {
     var finish = function(item, message) {
       // The main panel may have opened while the helper ran: then no picker, and a staged image is cleaned up.
       var outcome = Grab.grabOutcome(root.opened || root.pickOpen, item)
@@ -516,19 +528,20 @@ Item {
 
     // Stamp "copied at" when a new item lands on top. The built-in history
     // keeps no timestamps, so this is observed, not recorded by the capture.
-    if (hadHistory && root.timesLoaded && keys.length > 0 && keys[0] !== previousTop) {
-      var wasPushedDown = previousTop === "" || (keys.length > 1 && keys[1] === previousTop)
-      if (wasPushedDown) root.stampTime(keys[0], Date.now())
+    // Poll cadence: items that land together between two reads are all above the old top and share one stamp.
+    if (hadHistory && root.timesLoaded) {
+      var fresh = Grab.newTopKeys(previousTop, keys, 10)
+      if (fresh.length > 0) root.stampTimes(fresh, Date.now())
     }
     root.pruneTimes()
     root.rebuildIfOpen()
   }
 
-  function stampTime(key, ms) {
+  function stampTimes(newKeys, ms) {
     if (!root.stateOK) return
     var next = {}
     for (var k in root.times) next[k] = root.times[k]
-    next[key] = ms
+    for (var i = 0; i < newKeys.length; i++) next[newKeys[i]] = ms
     root.times = next
     root.saveTimes()
   }
@@ -730,6 +743,7 @@ Item {
       else cp[q] = root.previewCopies[q]
     }
     if (cpChanged) root.previewCopies = cp
+    root.copyTries = {}
   }
 
   function probeImages(paths) {
@@ -787,6 +801,45 @@ Item {
     root.previewCopies = next
   }
 
+  property var copyTries: ({})
+
+  // A copy that has gone missing (cleaned up, or removed by hand) is asked for again once, and shows "No
+  // preview" if that does not work either. The check also touches each copy, so the cache's age rule keeps it.
+  function verifyCopies() {
+    var files = []
+    var byFile = {}
+    for (var p in root.previewCopies) {
+      var c = root.previewCopies[p]
+      if (c.state === "ok" && c.file) { files.push(c.file); byFile[c.file] = p }
+    }
+    if (files.length === 0) return
+    root.runCapture(["sh", "-c", Grab.copyCheckScript, "check"].concat(files), 5000, function(ok, text) {
+      if (!ok) return
+      var present = {}
+      var lines = String(text || "").split("\n")
+      for (var i = 0; i < lines.length; i++) present[lines[i]] = true
+      for (var f in byFile) if (!present[f]) root.copyLost(byFile[f])
+    })
+  }
+
+  function copyLost(stockPath) {
+    var step = Grab.copyRetry(root.copyTries[stockPath])
+    var tries = {}
+    for (var k in root.copyTries) tries[k] = root.copyTries[k]
+    tries[stockPath] = step.tries
+    root.copyTries = tries
+    var next = {}
+    for (var q in root.previewCopies) if (q !== stockPath) next[q] = root.previewCopies[q]
+    if (step.retry) {
+      root.previewCopies = next
+      if (root.copyQueue.indexOf(stockPath) < 0) root.copyQueue = root.copyQueue.concat([stockPath])
+      root.startCopy()
+    } else {
+      next[stockPath] = { state: "failed", url: "" }
+      root.previewCopies = next
+    }
+  }
+
   // One copy at a time: copy, then probe the COPY (the budget is decided on the bytes the card will decode).
   // Any failure leaves the card without a preview.
   function startCopy() {
@@ -808,7 +861,7 @@ Item {
       }
       root.runCapture(["sh", "-c", Grab.probeScript, "probe", copy], 8000, function(ok2, text2) {
         var meta = ok2 ? Grab.parseProbe(text2)[copy] : null
-        if (root.metaPreviewable(meta)) done({ state: "ok", url: Util.fileUrl(copy) })
+        if (root.metaPreviewable(meta)) done({ state: "ok", url: Util.fileUrl(copy), file: copy })
         else done({ state: "failed", url: "" })
       })
     })
@@ -1736,12 +1789,14 @@ Item {
   property bool timesArmed: false
   property int catsReadSeq: 0
 
-  function reloadCats() {
+  // cb(state) is told "ok" (a good read, or no file yet), or "unreadable" (any failure, or a newer read took over).
+  // Writes stay off from the moment this starts until a good read has answered.
+  function reloadCats(cb) {
     root.catsWritable = false
-    if (!root.stateOK) return
+    if (!root.stateOK) { if (cb) cb("unreadable"); return }
     var seq = ++root.catsReadSeq
     root.readState("categories", root.maxFileBytes, "", function(r) {
-      if (seq !== root.catsReadSeq) return
+      if (seq !== root.catsReadSeq) { if (cb) cb("unreadable"); return }
       if (r.state === "missing") {
         root.store = Categories.emptyData()
         root.storeText = ""
@@ -1766,13 +1821,14 @@ Item {
         }
       }
       root.rebuildIfOpen()
+      if (cb) cb(root.catsWritable ? "ok" : "unreadable")
     })
   }
 
   // The stock history is Omarchy's file: read-only for OmaPegui, one bounded read at a time. A missing
   // file means an empty history (the stock plugin may not be enabled); too large or unreadable keeps the
-  // previous snapshot. A timer asks again every 2 s, open or closed (so every new item is seen and stamped
-  // as it arrives), and an unchanged file (same size, mtime and inode) costs no read at all.
+  // previous snapshot. A timer asks again (2 s open, 5 s closed), so new items are seen and
+  // stamped as they arrive (items that land within one interval share a stamp), and an unchanged file (same size, mtime and inode) costs no read at all.
   property string historySig: ""
   property bool historyLoaded: false
   property bool historyBusy: false
@@ -1803,7 +1859,7 @@ Item {
   }
 
   Timer {
-    interval: 2000
+    interval: root.opened ? 2000 : 5000
     repeat: true
     running: root.stateReady
     onTriggered: root.reloadHistory()

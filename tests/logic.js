@@ -932,7 +932,7 @@ Promise.all(pending).then(() => console.log(passed + " passed" + (process.exitCo
 test("the history poll also runs while the panel is closed, and cards decode private copies only", () => {
   const main = fs.readFileSync(path.join(root, "OmaPegui.qml"), "utf8")
   const timer = main.slice(main.indexOf("function reloadHistory"), main.indexOf("function reloadTimes"))
-  assert.ok(/interval:\s*2000[\s\S]*running:\s*root\.stateReady\s*\n/.test(timer), "the history timer runs whenever the state is ready (open or closed)")
+  assert.ok(/interval:\s*root\.opened \? 2000 : 5000[\s\S]*running:\s*root\.stateReady\s*\n/.test(timer), "the history timer runs whenever the state is ready (2 s open, 5 s closed)")
   assert.ok(!/running:[^\n]*opened/.test(timer), "the history timer does not depend on the panel being open")
   assert.ok(/root\.historySig/.test(timer), "an unchanged file is skipped by its signature")
   // a card never gets a stock path: only the re-probed private copy
@@ -954,4 +954,50 @@ test("python caches are ignored and not tracked; the helpers write all bytes and
   assert.ok(/def write_all/.test(io) && !/lambda b: os\.write/.test(io) && !/\n\s+os\.write\(tfd, head\)/.test(io), "writes go through write_all")
   const rs = fs.readFileSync(path.join(root, "readstate.sh"), "utf8")
   assert.ok(/def finish\(state[^\n]*\n\s+signal\.alarm\(0\)/.test(rs), "finish cancels the alarm first")
+})
+
+test("new items at the top of the history: one at a time, several within one poll, and unrelated changes", () => {
+  assert.deepStrictEqual(G.newTopKeys("a", ["b", "a", "z"]), ["b"])
+  assert.deepStrictEqual(G.newTopKeys("a", ["c", "b", "a"]), ["c", "b"], "two items inside one poll are both new")
+  assert.deepStrictEqual(G.newTopKeys("a", ["a", "b"]), [], "nothing changed")
+  assert.deepStrictEqual(G.newTopKeys("a", ["x", "y", "z"]), [], "the old top is gone: a replaced list is not stamped as new")
+  assert.deepStrictEqual(G.newTopKeys("", ["a", "b"]), ["a"], "from an empty history only the top counts")
+  assert.deepStrictEqual(G.newTopKeys("a", []), [])
+  const long = ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9", "n10", "n11", "a"]
+  assert.deepStrictEqual(G.newTopKeys("a", long, 10), [], "an old top further down than the window is not trusted")
+  assert.deepStrictEqual(G.newTopKeys("a", ["b", "c", "a"], 1), [], "limited look-ahead")
+  // a second item that moves an old one to the top (re-copy) is not new twice
+  assert.deepStrictEqual(G.newTopKeys("b", ["a", "b"]), ["a"])
+})
+
+test("a missing copy is asked for again once, never in a loop", () => {
+  assert.deepStrictEqual(G.copyRetry(undefined), { retry: true, tries: 1 })
+  assert.deepStrictEqual(G.copyRetry(0), { retry: true, tries: 1 })
+  assert.deepStrictEqual(G.copyRetry(1), { retry: false, tries: 2 })
+  assert.deepStrictEqual(G.copyRetry(5), { retry: false, tries: 6 })
+  assert.strictEqual(G.copyRetry("junk").retry, true)
+  const main = fs.readFileSync(path.join(root, "OmaPegui.qml"), "utf8")
+  assert.ok(/copyCheckScript/.test(main) && /function copyLost/.test(main) && /Grab\.copyRetry\(root\.copyTries/.test(main), "the panel checks its copies on open and applies copyRetry")
+  assert.ok(/copyLost[\s\S]*state: "failed"/.test(main), "after the one retry the card shows No preview")
+  assert.ok(/root\.verifyCopies\(\)/.test(main.slice(main.indexOf("function open"), main.indexOf("function close"))), "copies are verified when the panel opens")
+})
+
+test("copy to category re-reads the categories first and refuses on a failed read", () => {
+  assert.deepStrictEqual(G.freshReadGate("ok"), { go: true, message: "" })
+  assert.strictEqual(G.freshReadGate("missing").go, true)
+  for (const st of ["unreadable", "toolarge", "stale", undefined, null, ""]) { const r = G.freshReadGate(st); assert.strictEqual(r.go, false, String(st)); assert.ok(r.message.length > 0) }
+  const main = fs.readFileSync(path.join(root, "OmaPegui.qml"), "utf8")
+  const rg = main.slice(main.indexOf("function runGrab(done)"), main.indexOf("function runGrabRead"))
+  assert.ok(rg.indexOf("reloadCats(") > 0 && rg.indexOf("freshReadGate") > rg.indexOf("reloadCats(") && rg.indexOf("runGrabRead(done)") > rg.indexOf("freshReadGate"), "re-read, then the gate, then the grab")
+  assert.ok(!/runCapture/.test(rg), "nothing is read from the selection before the categories answer")
+  const rc = main.slice(main.indexOf("function reloadCats"), main.indexOf("The stock history is Omarchy"))
+  assert.ok(rc.indexOf("root.catsWritable = false") < rc.indexOf("readState(\"categories\""), "writes are off before the read starts")
+  assert.ok(/cb\(root\.catsWritable \? "ok" : "unreadable"\)/.test(rc), "the callback reports success only if the store is writable")
+})
+
+test("the probe runs every od and file under timeout", () => {
+  const ps = G.probeScript
+  assert.strictEqual((ps.match(/timeout 3 od /g) || []).length, 3)
+  assert.ok(/timeout 3 file -b/.test(ps))
+  assert.ok(!/(^|[^3] )od -An/.test(ps), "no bare od")
 })

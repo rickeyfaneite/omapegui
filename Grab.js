@@ -406,10 +406,38 @@ var jpegFrameAwk = "{ for (i = 1; i <= NF; i++) b[n++] = $i } END { " +
   "pos += 2 + len } }"
 var probeScript = "t=$(printf '\\t'); for f in \"$@\"; do printf '%s\\t' \"$f\"; if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then " +
   "stat -c \"%s$t%Y$t\" -- \"$f\" 2>/dev/null | tr -d '\\n'; " +
-  "od -An -tu1 -j12 -N19 -- \"$f\" 2>/dev/null | tr -s ' \\n' ' ' | sed 's/^ //; s/ $//'; printf '%s' \"$t\"; " +
-  "if [ \"$(od -An -tu1 -N2 -- \"$f\" 2>/dev/null | tr -d ' \\n')\" = 255216 ]; then " +
-  "od -An -v -tu1 -N65536 -- \"$f\" 2>/dev/null | awk '" + jpegFrameAwk + "' 2>/dev/null | head -1 | tr -d '\\n'; fi; printf '%s' \"$t\"; " +
-  "file -b -- \"$f\" 2>/dev/null | head -1; else echo; fi; done"
+  "timeout 3 od -An -tu1 -j12 -N19 -- \"$f\" 2>/dev/null | tr -s ' \\n' ' ' | sed 's/^ //; s/ $//'; printf '%s' \"$t\"; " +
+  "if [ \"$(timeout 3 od -An -tu1 -N2 -- \"$f\" 2>/dev/null | tr -d ' \\n')\" = 255216 ]; then " +
+  "timeout 3 od -An -v -tu1 -N65536 -- \"$f\" 2>/dev/null | awk '" + jpegFrameAwk + "' 2>/dev/null | head -1 | tr -d '\\n'; fi; printf '%s' \"$t\"; " +
+  "timeout 3 file -b -- \"$f\" 2>/dev/null | head -1; else echo; fi; done"
+
+// The private preview copies a card is about to show: each one that is still a regular file is touched (so the
+// cache's age rule keeps it) and printed. A copy that is missing is asked for again, once (copyRetry).
+var copyCheckScript = "for f in \"$@\"; do if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then touch -- \"$f\" 2>/dev/null; printf '%s\\n' \"$f\"; fi; done"
+
+// A copy that is gone (or failed to load) is requested again once, never in a loop: tries so far -> what to do.
+function copyRetry(tries) {
+  var t = Number(tries) || 0
+  return t < 1 ? { retry: true, tries: t + 1 } : { retry: false, tries: t + 1 }
+}
+
+// The keys at the top of the history that are new since `previousTop` was the first one: everything above it,
+// provided it is found within `maxAhead` places (the history was only added to at the top). When the old top
+// is not found within that distance (the list was replaced or reordered), or there was no old top, only the
+// first key counts, as a single new item; nothing is new when the top did not change.
+function newTopKeys(previousTop, keys, maxAhead) {
+  if (!keys || keys.length === 0 || keys[0] === previousTop) return []
+  if (previousTop === "" || previousTop === undefined || previousTop === null) return [keys[0]]
+  var limit = Math.min(keys.length - 1, maxAhead === undefined ? 10 : maxAhead)
+  for (var i = 1; i <= limit; i++) if (keys[i] === previousTop) return keys.slice(0, i)
+  return []
+}
+
+// A copy to category builds its save from a read taken now: only a good read of the categories lets it go on.
+function freshReadGate(readState) {
+  if (readState === "ok" || readState === "missing") return { go: true, message: "" }
+  return { go: false, message: "Saved clips could not be read, so nothing was saved" }
+}
 
 // Text outside [...] (nested) and outside "..." pairs: libmagic puts embedded Exif/thumbnail data in
 // brackets and file comments in quotes, and neither may speak for the picture's size.
@@ -542,7 +570,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, sizeWithinBudget: sizeWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, webpDims: webpDims, frameDims: frameDims, jpegFrameFromDesc: jpegFrameFromDesc, parseProbe: parseProbe, probeScript: probeScript, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo, parseRead: parseRead,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, sizeWithinBudget: sizeWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, webpDims: webpDims, frameDims: frameDims, jpegFrameFromDesc: jpegFrameFromDesc, parseProbe: parseProbe, probeScript: probeScript, copyCheckScript: copyCheckScript, copyRetry: copyRetry, newTopKeys: newTopKeys, freshReadGate: freshReadGate, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo, parseRead: parseRead,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

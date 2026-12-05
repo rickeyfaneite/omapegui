@@ -779,7 +779,7 @@ bigger=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do n=$("$RS" history 500000 | tai
 [[ $bigger == 0 ]] && ok "history: a growing file never yields more than the cap" || bad "growing file exceeded the cap"
 rm -f "$HF"
 # the bytes-read limit itself, with a source that never ends (a pipe: no size to trust)
-python3 - "$SRC" <<'PY' && ok "imgio.read_chunks stops an endless source at the cap and never hands over more than the cap" || bad "read_chunks limit"
+python3 -B - "$SRC" <<'PY' && ok "imgio.read_chunks stops an endless source at the cap and never hands over more than the cap" || bad "read_chunks limit"
 import os, sys, threading
 sys.path.insert(0, sys.argv[1])
 import imgio
@@ -857,10 +857,37 @@ printf 'GIF89a-xxxx' > "$STK/$P3.gif"; chk "preview: a .gif is never copied" 1 "
 printf 'GIF89a-xxxx' > "$STK/$P3.png"; chk "preview: GIF bytes under a .png name are refused" 1 "$P/img-preview.sh" "$STK/$P3.png"
 before=$(ls "$PVC" | wc -l | tr -d ' ')
 rm -f "$STK/$P3.png" "$STK/$P3.gif" "$STK/$P2.png"
-# the cache is pruned: 70 different images leave at most 64 copies
+# the cache is pruned by age and by a generous ceiling, never by a small count: 70 copies all stay
 for i in $(seq 1 70); do { cat "$T/png.bin"; printf '%s' "$i"; } > "$STK/pv$i.png"; "$P/img-preview.sh" "$STK/pv$i.png" >/dev/null; done
-n=$(ls "$PVC" | wc -l | tr -d ' '); [[ $n -le 64 ]] && ok "preview cache keeps at most 64 copies ($n)" || bad "cache not pruned ($n)"
+n=$(ls "$PVC" | wc -l | tr -d ' '); [[ $n -ge 70 ]] && ok "preview cache keeps every copy the strip may still show ($n of 70)" || bad "cache pruned too early ($n)"
+# a copy that is used again is refreshed (touched), and one unused for over a day goes on the next copy
+oldf=$(ls "$PVC" | head -1); oldp=$PVC/$oldf; touch -t 202001010000 "$oldp"
+touch -t 202001010000 "$PVC/$(ls "$PVC" | sed -n 2p)"; gone=$PVC/$(ls "$PVC" | sed -n 2p)
+for i in $(seq 1 70); do [[ $(cmp -s "$oldp" "$STK/pv$i.png"; echo $?) == 0 ]] && keepsrc="$STK/pv$i.png"; done
+"$P/img-preview.sh" "$keepsrc" >/dev/null
+[[ -e $oldp && $(find "$oldp" -mtime -1 | wc -l | tr -d ' ') == 1 ]] && ok "a reused copy is touched and survives the age rule" || bad "reused copy not refreshed"
+[[ ! -e $gone ]] && ok "a copy unused for over a day is removed" || bad "old copy kept"
 rm -f "$STK"/pv*.png
+python3 -B - "$SRC" "$T" <<'PY' && ok "imgio.prune_previews: age rule, then oldest first over the file and byte ceilings, never the copy just made" || bad "prune_previews"
+import os, sys, time
+sys.path.insert(0, sys.argv[1]); import imgio
+d = os.path.join(sys.argv[2], "pc"); os.mkdir(d)
+fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+now = time.time()
+def mk(name, size, age):
+    p = os.path.join(d, name); open(p, "wb").write(b"x" * size); os.utime(p, (now - age, now - age))
+def names(): return sorted(os.listdir(d))
+mk("old", 10, 90000); mk("a", 10, 300); mk("b", 10, 200); mk("c", 10, 100); mk("new", 10, 0)
+mk(".pv.stray", 1, 500); mk(".pv.fresh", 1, 5)
+imgio.prune_previews(fd, "new", now=now)
+assert names() == [".pv.fresh", "a", "b", "c", "new"], names()
+imgio.prune_previews(fd, "new", now=now, max_files=3)
+assert names()[-3:] == ["b", "c", "new"] and "a" not in names(), names()
+imgio.prune_previews(fd, "new", now=now, max_bytes=15)   # b, c, new = 30 bytes -> oldest first until it fits
+assert "b" not in names() and "new" in names(), names()
+imgio.prune_previews(fd, "new", now=now, max_files=0, max_bytes=0)
+assert names() == [".pv.fresh", "new"], names()          # the copy just made always stays
+PY
 # the source is opened once: replacing the path afterwards cannot change what is read from the descriptor
 python3 -B - "$SRC" "$STK" "$T" <<'PY' && ok "imgio: bytes come from the descriptor opened first, not from the path as it is later" || bad "swapped path"
 import os, sys
@@ -913,6 +940,15 @@ assert not os.path.exists(os.path.join(imgdir, name)), "a truncated image was re
 assert not [n for n in os.listdir(imgdir) if n.startswith(".save")], os.listdir(imgdir)
 os.unlink(src)
 PY
+echo "---- the probe cannot be held by a file swapped for a FIFO"
+mkdir -p "$T/fakebin"; printf '#!/bin/sh\nsleep 30\n' > "$T/fakebin/od"; chmod +x "$T/fakebin/od"
+cp "$T/png.bin" "$T/probe-target.png"
+st=$(date +%s); out=$(PATH="$T/fakebin:$PATH" within 20 sh -c "$(cat "$T/probe.sh")" probe "$T/probe-target.png"); rc=$?; el=$(( $(date +%s) - st ))
+[[ $rc == 0 && $el -le 12 && $out == "$T/probe-target.png"* ]] && ok "an od that never returns (a swapped-in FIFO) is cut off by timeout ($el s), the probe still answers" || bad "probe held by blocked od rc=$rc el=$el"
+mkfifo "$T/probe-fifo.png"; st=$(date +%s); out=$(within 10 sh -c "$(cat "$T/probe.sh")" probe "$T/probe-fifo.png"); rc=$?; el=$(( $(date +%s) - st ))
+[[ $rc == 0 && $el -le 2 ]] && ok "a FIFO given to the probe is skipped at once" || bad "probe FIFO rc=$rc el=$el"
+grep -q "timeout 3 od" "$T/probe.sh" && ! grep -Eq "(^|[^3] )od -An" "$T/probe.sh" && ok "every od in the probe runs under timeout" || bad "an od without timeout"
+find "$SRC" -name __pycache__ -o -name '*.pyc' | grep -q . && bad "bytecode was written during the run" || ok "no __pycache__ or .pyc appeared during the run"
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"
