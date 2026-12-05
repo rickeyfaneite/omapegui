@@ -27,6 +27,11 @@ exec /bin/mv "${args[@]}"
 S
 fi
 chmod +x "$T/bin/"* "$T/omarchy/bin/"*
+# setup.sh uses GNU `stat -c %h`; on macOS stand in for it so the test runs the real script
+if ! stat -c %h / >/dev/null 2>&1; then
+  printf '#!/bin/bash\nif [[ $1 == -c && $2 == %%h ]]; then shift 2; [[ $1 == -- ]] && shift; exec /usr/bin/stat -f %%l "$1"; fi\nexec /usr/bin/stat "$@"\n' > "$T/bin/stat"
+fi
+chmod +x "$T/bin/"* 2>/dev/null
 export STUBLOG="$T/stub.log" STUBDIR="$T" PATH="$T/bin:$PATH"
 ok(){ echo "PASS $1"; }; bad(){ echo "FAIL $1"; FAILED=1; }
 FAILED=0
@@ -55,6 +60,11 @@ mode(){ perl -e 'printf "%o", (stat($ARGV[0]))[2] & 07777' "$1"; }
 salt2=$("$P/setup.sh"); [[ $salt == $salt2 ]] && ok "salt is stable across runs" || bad salt
 echo '{}' > $S/categories.json; chmod 644 $S/categories.json; echo '{}' > $S/times.json; chmod 664 $S/times.json; touch $S/images/x.png; chmod 644 $S/images/x.png
 "$P/setup.sh" >/dev/null; [[ $(mode $S/categories.json) == 600 && $(mode $S/times.json) == 600 && $(mode $S/images/x.png) == 600 ]] && ok "existing files re-set to 600" || bad "file modes"
+# A hard link from outside the folder shares the inode: its mode must stay as it is
+echo x > "$T/outside.txt"; chmod 644 "$T/outside.txt"; ln "$T/outside.txt" $S/images/linked.png
+"$P/setup.sh" >/dev/null; [[ $(mode "$T/outside.txt") == 644 ]] && ok "hard-linked image: mode left alone" || bad "hardlinked image chmod-ed"
+rm -f $S/images/linked.png
+echo '{}' > $S/times.json; ln $S/times.json "$T/times.link"; chk "hard-linked state file -> refused" 5 "$P/setup.sh"; rm -f "$T/times.link"
 chmod 755 $S; "$P/setup.sh" >/dev/null; [[ $(mode $S) == 700 ]] && ok "state folder re-set to 700" || bad "dir re-set"
 rm $S/images/x.png
 mv $S $S.real; ln -s $S.real $S; chk "state folder is a symlink -> refused" 3 "$P/setup.sh"; rm $S; mv $S.real $S

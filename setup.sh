@@ -41,11 +41,16 @@ for f in categories.json times.json salt; do
   p="$state/$f"
   [[ -L $p ]] && exit 5
   [[ -e $p && ! -f $p ]] && exit 5
-  if [[ -e $p ]]; then chmod -- 600 "$p" || exit 6; fi
+  # A second hard link means the inode is shared with a file outside this folder: leave its mode alone.
+  if [[ -e $p ]]; then
+    [[ -O $p && $(stat -c %h -- "$p") == 1 ]] || exit 5
+    chmod -- 600 "$p" || exit 6
+  fi
 done
 
-# Saved images are the plugin's own regular files.
-find "$images" -maxdepth 1 -type f -exec chmod 600 {} + || exit 6
+# Saved images are the plugin's own regular files: ours and with a single link. A file that shares its
+# inode with another name (a hard link from outside) is skipped, never chmod-ed.
+find "$images" -maxdepth 1 -type f -user "$(id -u)" -links 1 -exec chmod 600 {} + || exit 6
 
 if [[ ! -s $state/salt ]]; then
   tmp=$(mktemp "$state/.salt.XXXXXX") || exit 7
