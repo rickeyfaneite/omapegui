@@ -773,7 +773,6 @@ Item {
 
   // Largest image that is decoded for a preview.
   readonly property int previewMaxBytes: 20 * 1024 * 1024
-  readonly property int previewMaxPixels: 40000000
 
   // The preview URL only once the probe has reported an image of sane size;
   // until then, or for a larger one, the card shows a plain placeholder.
@@ -781,7 +780,7 @@ Item {
     if (!row.previewImage) return ""
     var meta = root.imageMeta[row.previewPath]
     if (!meta || meta.failed || !meta.width || !meta.height) return ""
-    if (meta.bytes > root.previewMaxBytes || meta.width * meta.height > root.previewMaxPixels) return ""
+    if (meta.bytes > root.previewMaxBytes || !Grab.sizeWithinBudget(meta.width, meta.height)) return ""
     // Decided from the file's content (what `file` reports), never its name or offered type:
     // only PNG, JPEG and static WebP are decoded inside the shell.
     if (!Grab.cardPreviewable(meta.desc, meta.head)) return ""
@@ -793,7 +792,7 @@ Item {
     var meta = root.imageMeta[row.previewPath]
     if (!meta) return ""
     if (meta.failed || !meta.width) return "No preview"
-    if (meta.bytes > root.previewMaxBytes || meta.width * meta.height > root.previewMaxPixels)
+    if (meta.bytes > root.previewMaxBytes || !Grab.sizeWithinBudget(meta.width, meta.height))
       return "Too large to preview\n" + meta.width + " \u00d7 " + meta.height
     if (!Grab.cardPreviewable(meta.desc, meta.head)) return Grab.cardNoPreviewNote(meta.desc, meta.head)
     return ""

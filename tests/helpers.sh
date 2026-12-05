@@ -666,6 +666,8 @@ case $h in
   *) echo "data" ;;
 esac
 S
+# an awk that only counts its runs: the probe must start it for JPEGs alone
+AWKREAL=$(command -v awk); printf '#!/bin/bash\necho x >> "${AWKLOG:-/dev/null}"\nexec %s "$@"\n' "$AWKREAL" > "$PB/awk"
 chmod +x "$PB"/*
 PF="$T/probefx"; mkdir -p "$PF"
 mk_png 64 64 > "$PF/png.png"; mk_jpeg 64 64 > "$PF/jpeg.jpg"; mk_gif 64 64 > "$PF/gif.gif"; mk_gif 64 64 > "$PF/gif-named.png"
@@ -687,7 +689,8 @@ cp "$PF/jpeg-thumb.jpg" "$PF/jpeg-thumbconf.jpg"
 printf 'JPEG image data, Exif standard: [TIFF image data, little-endian, direntries=2], baseline, precision 8, 16x16, components 3\n' > "$PF/jpeg-thumbconf.jpg.lm"
 { printf '\xff\xd8'; printf "$APP0"; printf 'tinybody'; } > "$PF/jpeg-nosof.jpg"; JF 72x72 800x600 > "$PF/jpeg-nosof.jpg.lm"
 ln -s "$PF/png.png" "$PF/link.png"
-out=$(cd "$PF" && PATH="$PB:$PATH" sh -c "$(cat "$T/probe.sh")" probe "$PF/png.png" "$PF/jpeg.jpg" "$PF/jpeg-big.jpg" "$PF/jpeg-liar.jpg" "$PF/jpeg-thumb.jpg" "$PF/jpeg-thumbconf.jpg" "$PF/jpeg-nosof.jpg" "$PF/gif.gif" "$PF/gif-named.png" "$PF/lossy.webp" "$PF/lossless.webp" "$PF/vp8x-anim.webp" "$PF/vp8x-static.webp" "$PF/webp15.webp" "$PF/lossless-edge.webp" "$PF/lossless-short.webp" "$PF/vp8x-nodims.webp" "$PF/link.png" "$PF/missing.png")
+: > "$T/awk.log"
+out=$(cd "$PF" && AWKLOG="$T/awk.log" PATH="$PB:$PATH" sh -c "$(cat "$T/probe.sh")" probe "$PF/png.png" "$PF/jpeg.jpg" "$PF/jpeg-big.jpg" "$PF/jpeg-liar.jpg" "$PF/jpeg-thumb.jpg" "$PF/jpeg-thumbconf.jpg" "$PF/jpeg-nosof.jpg" "$PF/gif.gif" "$PF/gif-named.png" "$PF/lossy.webp" "$PF/lossless.webp" "$PF/vp8x-anim.webp" "$PF/vp8x-static.webp" "$PF/webp15.webp" "$PF/lossless-edge.webp" "$PF/lossless-short.webp" "$PF/vp8x-nodims.webp" "$PF/link.png" "$PF/missing.png")
 printf '%s' "$out" > "$T/probe.out"
 verdicts=$(cd "$SRC" && PF="$PF" node -e '
 const G = require("./Grab.js"), fs = require("fs")
@@ -697,6 +700,7 @@ for (const n of names) { const e = m[process.env.PF + "/" + n]; console.log(n + 
 ' "$T/probe.out" | tr '\n' ' ')
 want="png.png=ok jpeg.jpg=ok jpeg-big.jpg=ok jpeg-liar.jpg=failed jpeg-thumb.jpg=ok jpeg-thumbconf.jpg=failed jpeg-nosof.jpg=failed gif.gif=none gif-named.png=none lossy.webp=ok lossless.webp=ok vp8x-anim.webp=none vp8x-static.webp=ok webp15.webp=failed lossless-edge.webp=ok lossless-short.webp=failed vp8x-nodims.webp=ok link.png=failed missing.png=failed "
 [[ $verdicts == "$want" ]] && ok "the real probe + parser on real libmagic wording: PNG, JPEG, lossy, lossless (dimensions from the VP8L header) and static VP8X preview; GIF (also named .png) and animated VP8X do not; a 15-byte WebP, a truncated lossless, a symlink and a missing file fail closed" || { bad "probe verdicts"; echo "got:  $verdicts"; echo "want: $want"; cat -A "$T/probe.out" | head -12; }
+[[ $(wc -l < "$T/awk.log" | tr -d ' ') == 6 ]] && ok "the JPEG walk runs for the six JPEG fixtures only: PNG, WebP and GIF files never start awk" || { bad "awk ran $(wc -l < "$T/awk.log" | tr -d ' ') times, expected 6"; }
 dims=$(cd "$SRC" && PF="$PF" node -e '
 const G = require("./Grab.js"), fs = require("fs")
 const m = G.parseProbe(fs.readFileSync(process.argv[1], "utf8"))

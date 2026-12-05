@@ -297,10 +297,12 @@ function nextStep(g, ctrlCAllowed) {
 // 25 million pixels. The picker checks it again before it hands a file to the image decoder.
 var maxImageSide = 12000
 var maxImagePixels = 25000000
+function sizeWithinBudget(w, h) {
+  return typeof w === "number" && typeof h === "number" && w >= 1 && h >= 1 && w <= maxImageSide && h <= maxImageSide && w * h <= maxImagePixels
+}
 function imageWithinBudget(item) {
   if (!item || item.kind !== "image") return false
-  var w = item.width, h = item.height
-  return typeof w === "number" && typeof h === "number" && w >= 1 && h >= 1 && w <= maxImageSide && h <= maxImageSide && w * h <= maxImagePixels
+  return sizeWithinBudget(item.width, item.height)
 }
 // Only formats whose decode the header budget bounds get a preview: PNG, JPEG and static
 // WebP. GIF and animated WebP never do (the decoder would run inside the shell and its frame
@@ -405,7 +407,8 @@ var jpegFrameAwk = "{ for (i = 1; i <= NF; i++) b[n++] = $i } END { " +
 var probeScript = "t=$(printf '\\t'); for f in \"$@\"; do printf '%s\\t' \"$f\"; if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then " +
   "stat -c \"%s$t%Y$t\" -- \"$f\" 2>/dev/null | tr -d '\\n'; " +
   "od -An -tu1 -j12 -N19 -- \"$f\" 2>/dev/null | tr -s ' \\n' ' ' | sed 's/^ //; s/ $//'; printf '%s' \"$t\"; " +
-  "od -An -v -tu1 -N65536 -- \"$f\" 2>/dev/null | awk '" + jpegFrameAwk + "' 2>/dev/null | head -1 | tr -d '\\n'; printf '%s' \"$t\"; " +
+  "if [ \"$(od -An -tu1 -N2 -- \"$f\" 2>/dev/null | tr -d ' \\n')\" = 255216 ]; then " +
+  "od -An -v -tu1 -N65536 -- \"$f\" 2>/dev/null | awk '" + jpegFrameAwk + "' 2>/dev/null | head -1 | tr -d '\\n'; fi; printf '%s' \"$t\"; " +
   "file -b -- \"$f\" 2>/dev/null | head -1; else echo; fi; done"
 
 // Text outside [...] (nested) and outside "..." pairs: libmagic puts embedded Exif/thumbnail data in
@@ -526,7 +529,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, webpDims: webpDims, frameDims: frameDims, jpegFrameFromDesc: jpegFrameFromDesc, parseProbe: parseProbe, probeScript: probeScript, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, sizeWithinBudget: sizeWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, webpDims: webpDims, frameDims: frameDims, jpegFrameFromDesc: jpegFrameFromDesc, parseProbe: parseProbe, probeScript: probeScript, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

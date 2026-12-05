@@ -497,6 +497,9 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.strictEqual(G.imageWithinBudget(img(" width=12000 height=100")), true)
   assert.strictEqual(G.imageWithinBudget(img(" width=12001 height=100")), false)
   assert.strictEqual(G.imageWithinBudget(img("")), false)
+  // cards use the very same budget as the picker: 25 MP and 12000 px a side
+  for (const [w, h, ok] of [[5000, 5000, true], [5001, 5000, false], [12000, 100, true], [12001, 100, false], [6000, 4000, true], [7680, 2160, true], [40000, 30000, false], [0, 5, false], [5, 0, false], [-1, 5, false], [NaN, 5, false], ["5", 5, false], [undefined, 5, false]])
+    assert.strictEqual(G.sizeWithinBudget(w, h), ok, w + "x" + h)
   // previews: only PNG, JPEG and static WebP, and only when the helper said preview=ok and the budget passed
   const imgm = (mime, extra) => G.parseGrab("OMAPEGUI-GRAB kind=image src=clipboard mime=" + mime + " name=" + "a".repeat(64) + ".png" + extra)
   for (const m of ["image/png", "image/jpeg", "image/webp"]) assert.strictEqual(G.imagePreviewable(imgm(m, " width=100 height=100 preview=ok")), true, m)
