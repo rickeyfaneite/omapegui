@@ -483,7 +483,6 @@ test("OmaPegui never writes Omarchy's clipboard history; History rows have no de
   const qml = fs.readFileSync(path.join(root, "OmaPegui.qml"), "utf8")
   assert.ok(!/deleteHistoryEntry/.test(qml), "deleteHistoryEntry is gone")
   assert.ok(!/historyFile\s*\.\s*(setText|writeText|write)\b/.test(qml), "no write through historyFile")
-  assert.ok(/id:\s*historyFile[\s\S]{0,400}blockWrites:\s*true/.test(qml), "the history FileView blocks writes")
   assert.ok(!/setText\([^)]*historyPath/.test(qml), "no setText on historyPath")
   assert.ok(!/(writeFile|writeText|runCmd|runCapture)[^\n]*historyPath/.test(qml), "historyPath is never an argument of a writer")
   const writers = (qml.match(/\b\w+\.setText\(/g) || []).map(w => w.replace(".setText(", ""))
@@ -491,7 +490,8 @@ test("OmaPegui never writes Omarchy's clipboard history; History rows have no de
   // no helper script touches the stock history or deletes inside the stock images folder
   for (const f of fs.readdirSync(root).filter(n => n.endsWith(".sh"))) {
     const src = fs.readFileSync(path.join(root, f), "utf8")
-    assert.ok(!/clipboard-history/.test(src), f + " does not mention the stock history file")
+    if (f === "readstate.sh") assert.ok(!/O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND|os\.(write|unlink|rename|remove|chmod|fchmod)|open\([^)]*["']w/.test(src), "readstate.sh never opens for writing or changes anything")
+    else assert.ok(!/clipboard-history/.test(src), f + " does not mention the stock history file")
     if (f !== "img-save.sh" && f !== "img-put.sh") assert.ok(!/clipboard-images/.test(src), f + " does not touch the stock images folder")
     for (const line of src.split("\n")) if (/clipboard-images/.test(line) && !/^\s*#/.test(line)) assert.ok(!/\b(rm|mv|truncate|dd)\b|>\s*\S*clipboard-images/.test(line), f + ": " + line)
   }
@@ -499,6 +499,38 @@ test("OmaPegui never writes Omarchy's clipboard history; History rows have no de
   const menu = qml.slice(qml.indexOf("function cardMenuItems"), qml.indexOf("function saveSubItems"))
   assert.ok(/if \(Categories\.canDelete\(t\)\) items\.push\(\{ id: "delete"/.test(menu), "the Delete entry is guarded by canDelete")
   assert.ok(/function removeTarget\(t\) \{\s*if \(!Categories\.canDelete\(t\)\) return/.test(qml), "removeTarget refuses history rows")
+})
+
+test("no FileView, readFresh or size-then-open read of a foreign path remains; reads go through readstate.sh", () => {
+  const qmls = fs.readdirSync(root).filter(n => n.endsWith(".qml"))
+  const main = fs.readFileSync(path.join(root, "OmaPegui.qml"), "utf8")
+  for (const w of ["readFresh", "freshReader", "fileSize(", "historyFile", "themeFile", "historyArmed"]) assert.ok(main.indexOf(w) < 0, w + " is gone")
+  for (const n of qmls) {
+    const src = fs.readFileSync(path.join(root, n), "utf8")
+    assert.ok(!/\.text\(\)/.test(src), n + ": nothing reads a file through text()")
+    assert.ok(!/blockLoading|blockAllReads/.test(src), n + ": no blocking read")
+    // every FileView is write-only: it never preloads, never loads, never watches
+    const blocks = src.split(/\bFileView\s*\{/).slice(1)
+    for (const blk of blocks) {
+      const body = blk.slice(0, blk.indexOf("\n  }\n"))
+      assert.ok(/preload:\s*false/.test(body), n + ": a FileView without preload: false")
+      assert.ok(!/onLoaded|onLoadFailed|watchChanges|onFileChanged/.test(body), n + ": a FileView that loads or watches")
+    }
+  }
+  // the one reader: readstate.sh, for exactly the four known files, with a hard cap
+  assert.ok(/readState\("history", root\.maxFileBytes/.test(main) && /readState\("categories"/.test(main) && /readState\("times"/.test(main) && /readState\("theme", 65536/.test(main) && /readState\("shell", 1048576/.test(main))
+  const rs = fs.readFileSync(path.join(root, "readstate.sh"), "utf8")
+  for (const w of ["O_NONBLOCK", "O_NOFOLLOW", "S_ISREG", "fstat", "signal.alarm"]) assert.ok(rs.indexOf(w) >= 0, "readstate.sh uses " + w)
+  const io = fs.readFileSync(path.join(root, "imgio.py"), "utf8")
+  for (const w of ["O_NONBLOCK", "O_NOFOLLOW", "S_ISREG", "fstat", "O_EXCL", "src_dir_fd"]) assert.ok(io.indexOf(w) >= 0, "imgio.py uses " + w)
+  assert.ok(!/realpath|\bcp\b|\[\[ -f/.test(fs.readFileSync(path.join(root, "img-save.sh"), "utf8").replace(/^#.*$/gm, "")), "img-save.sh no longer re-resolves a path")
+  assert.ok(!/realpath|<\s*"\$|\[\[ -f/.test(fs.readFileSync(path.join(root, "img-put.sh"), "utf8").replace(/^#.*$/gm, "")), "img-put.sh no longer reopens a path")
+  // the answer parser
+  assert.deepStrictEqual(G.parseRead("OMAPEGUI-READ ok 5:1:2\n[1]"), { state: "ok", text: "[1]", sig: "5:1:2" })
+  assert.deepStrictEqual(G.parseRead("OMAPEGUI-READ ok 5:1:2\n"), { state: "ok", text: "", sig: "5:1:2" })
+  assert.strictEqual(G.parseRead("OMAPEGUI-READ unchanged 5:1:2").state, "unchanged")
+  for (const st of ["missing", "toolarge", "unreadable"]) assert.deepStrictEqual(G.parseRead("OMAPEGUI-READ " + st), { state: st, text: "", sig: "" })
+  for (const bad of ["", "OMAPEGUI-READ", "OMAPEGUI-READ bogus", "OMAPEGUI-READ ok\nx", "OMAPEGUI-READ ok abc\nx", "[1,2]", undefined, null, "OMAPEGUI-READ  ok 1:2:3"]) assert.strictEqual(G.parseRead(bad).state, "unreadable", String(bad))
 })
 
 test("the picker names the source, the nothing-to-save cases, and previews the first lines", () => {

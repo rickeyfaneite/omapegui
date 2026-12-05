@@ -37,6 +37,7 @@ Item {
   readonly property string imgPutScript: root.pluginDir + "/img-put.sh"
   readonly property string grabScript: root.pluginDir + "/grab.sh"
   readonly property string setupScript: root.pluginDir + "/setup.sh"
+  readonly property string readScript: root.pluginDir + "/readstate.sh"
   readonly property string stockImagesDir: root.home + "/.local/state/omarchy/clipboard-images"
   readonly property string historyPath: root.home + "/.local/state/omarchy/clipboard-history.json"
   readonly property string stateDir: root.home + "/.local/state/omarchy/omapegui"
@@ -85,6 +86,8 @@ Item {
   // Settings: OmaPegui's own entry in shell.json (see SettingsStore.qml).
   SettingsStore {
     id: settingsStore
+    active: root.opened
+    reader: function(sig, cb) { root.readState("shell", 1048576, sig, cb) }
     shell: root.shell
     pluginId: (root.manifest && root.manifest.id) ? String(root.manifest.id) : "io.github.rickeyfaneite.omapegui"
     onSaveFailed: root.showNotice("Settings could not be saved to shell.json.")
@@ -217,7 +220,7 @@ Item {
     root.flashT = null
     root.now = Date.now()
     root.forgetFailedProbes()
-    themeFile.reload()
+    root.reloadTheme()
     // Anything that failed at load gets another try: setup (the state folder),
     // the history (it may have appeared, shrunk, or been fixed) and the categories.
     if (!root.stateOK) root.runSetup()
@@ -340,7 +343,7 @@ Item {
 
   function openPicker(item, message) {
     root.pickGen++
-    themeFile.reload()
+    root.reloadTheme()
     root.pickScreen = root.focusedScreen()
     root.pickItem = item
     root.pickFilter = ""
@@ -1026,12 +1029,10 @@ Item {
     var before = root.store
     root.store = next
     root.saveOutcome = null
-    root.lastOwnWrite = Date.now()
     categoriesFile.setText(text)
     // Writes are synchronous, so the outcome is known here. Anything but a
     // confirmed save counts as failed: undo the edit and stop further changes.
     if (root.saveOutcome !== true) {
-      root.lastOwnWrite = 0   // nothing of ours reached the disk
       root.store = before
       root.catsWritable = false
       root.commitReason = "writefailed"
@@ -1113,11 +1114,10 @@ Item {
   // nothing is referenced; one that cannot be read, is too large or is malformed says
   // nothing, so null: nothing is deleted then.
   function withUsedImages(cb) {
-    root.fileSize(root.categoriesPath, function(info) {
-      if (info.state === "missing") { cb({}); return }
-      if (info.state !== "size" || info.size > root.maxFileBytes) { cb(null); return }
-      var raw = root.readFresh(root.categoriesPath)
-      var current = (raw === null || raw.length > ClipboardHistory.maxFileBytes) ? null : Categories.parse(raw)
+    root.readState("categories", root.maxFileBytes, "", function(r) {
+      if (r.state === "missing") { cb({}); return }
+      if (r.state !== "ok") { cb(null); return }
+      var current = Categories.parse(r.text)
       cb(current === null ? null : Categories.imagesInUse(current))
     })
   }
@@ -1554,7 +1554,6 @@ Item {
   // ---------------------------------------------------------------- plumbing
   // Writes to the category file stay off from now until a load has parsed it (or
   // found it missing). Every reload switches them off first.
-  property double lastOwnWrite: 0
 
   // A file is read at all only if it is no larger than this (bytes). The size is
   // asked of the file system first, so an oversized file is never loaded.
@@ -1630,81 +1629,130 @@ Item {
     p.running = true
   }
 
-  // Calls back with { state: "size", size }, { state: "missing" } (the load then
-  // reports that itself) or { state: "error" } (stat could not tell).
-  function fileSize(path, cb) {
-    root.runCapture(["sh", "-c", "if [ -e \"$1\" ] || [ -L \"$1\" ]; then stat -c %s -- \"$1\"; else echo missing; fi", "sh", path], 5000, function(ok, text) {
-      var t = String(text).trim()
-      if (!ok) { cb({ state: "error" }); return }
-      if (t === "missing") { cb({ state: "missing" }); return }
-      var n = Number(t)
-      if (t === "" || !isFinite(n) || n < 0) { cb({ state: "error" }); return }
-      cb({ state: "size", size: n })
+  // One bounded read of a known file, through one helper process (readstate.sh): the file is opened once,
+  // checked on that descriptor (a regular file, within the limit) and read for at most limit+1 bytes, so a
+  // replaced, special or growing file can neither exceed the limit nor block the shell. Calls back with
+  // { state: ok|unchanged|missing|toolarge|unreadable, text, sig }. `sig` (the signature of a previous
+  // "ok") lets an unchanged file be skipped without reading it.
+  function readState(kind, cap, sig, cb) {
+    root.runCapture([root.readScript, kind, String(cap), sig || ""], 6000, function(ok, text) {
+      cb(ok ? Grab.parseRead(text) : { state: "unreadable", text: "", sig: "" })
     })
   }
 
   readonly property string tooBigMessage: "The saved clips file is too large to read (over 16 MiB), so saved clips are read-only until it is fixed."
   readonly property string unreadableMessage: "The saved clips file could not be read, so saved clips are read-only until it is fixed."
 
-  // Files are armed (given their path, which loads them) only after a size
-  // check; from then on a reload is requested the same way after each check.
-  property bool historyArmed: false
+  // The two files OmaPegui writes are given their path (so they can be written) only after a good
+  // read; reading itself never goes through a FileView.
   property bool catsArmed: false
   property bool timesArmed: false
+  property int catsReadSeq: 0
 
   function reloadCats() {
     root.catsWritable = false
     if (!root.stateOK) return
-    root.fileSize(root.categoriesPath, function(info) {
-      if (info.state === "error") {
-        root.catsError = root.unreadableMessage
-        root.rebuildIfOpen()
-        return
-      }
-      if (info.state === "size" && info.size > root.maxFileBytes) {
+    var seq = ++root.catsReadSeq
+    root.readState("categories", root.maxFileBytes, "", function(r) {
+      if (seq !== root.catsReadSeq) return
+      if (r.state === "missing") {
+        root.store = Categories.emptyData()
+        root.storeText = ""
+        root.catsWritable = true
+        root.catsError = ""
+        root.catsArmed = true
+      } else if (r.state === "toolarge") {
         root.catsError = root.tooBigMessage
-        root.rebuildIfOpen()
-        return
+      } else if (r.state !== "ok") {
+        root.catsError = root.unreadableMessage
+      } else {
+        var d = Categories.parse(r.text)
+        if (d === null) {
+          root.catsWritable = false
+          root.catsError = root.unreadableMessage
+        } else {
+          root.store = d
+          root.storeText = r.text
+          root.catsWritable = true
+          root.catsError = ""
+          root.catsArmed = true
+        }
       }
-      if (!root.catsArmed) root.catsArmed = true
-      else categoriesFile.reload()
+      root.rebuildIfOpen()
     })
   }
 
-  // The stock history: loaded only if it is a size we are willing to read. Missing
-  // means an empty history (and the stock plugin may not be enabled); too large or
-  // unreadable keeps the previous snapshot. Until the file can be watched
-  // (`historyArmed`), a timer asks again, so the panel recovers on its own.
+  // The stock history is Omarchy's file: read-only for OmaPegui, one bounded read at a time. A missing
+  // file means an empty history (the stock plugin may not be enabled); too large or unreadable keeps the
+  // previous snapshot. While the panel is open (and until the first good read) a timer asks again, and an
+  // unchanged file costs no read at all.
+  property string historySig: ""
+  property bool historyLoaded: false
+  property bool historyBusy: false
+  property bool historyAgain: false
+
   function reloadHistory() {
     if (!root.stateReady) return
-    root.fileSize(root.historyPath, function(info) {
-      if (info.state === "missing") {
+    if (root.historyBusy) { root.historyAgain = true; return }
+    root.historyBusy = true
+    root.readState("history", root.maxFileBytes, root.historySig, function(r) {
+      root.historyBusy = false
+      if (r.state === "missing") {
         root.historyMissing = true
+        root.historySig = ""
+        root.historyLoaded = true
         root.loadHistory("[]")
-        return
+      } else if (r.state === "unchanged") {
+        root.historyMissing = false
+        root.historyLoaded = true
+      } else if (r.state === "ok") {
+        root.historyMissing = false
+        root.historyLoaded = true
+        root.historySig = r.sig
+        root.loadHistory(r.text)
       }
-      if (info.state !== "size" || info.size > root.maxFileBytes) return
-      root.historyMissing = false
-      if (!root.historyArmed) root.historyArmed = true
-      else historyFile.reload()
+      if (root.historyAgain) { root.historyAgain = false; root.reloadHistory() }
     })
   }
 
   Timer {
-    interval: 4000
+    interval: 2000
     repeat: true
-    running: root.stateReady && !root.historyArmed
+    running: root.stateReady && (root.opened || !root.historyLoaded)
     onTriggered: root.reloadHistory()
   }
 
   function reloadTimes() {
     if (!root.stateOK) return
-    root.fileSize(root.timesPath, function(info) {
-      // A missing file is armed too, so there is a path to write to; the load then
-      // reports it missing and starts the timestamps empty.
-      if (info.state !== "missing" && (info.state !== "size" || info.size > root.maxFileBytes)) return
-      if (!root.timesArmed) root.timesArmed = true
-      else timesFile.reload()
+    root.readState("times", root.maxFileBytes, "", function(r) {
+      if (r.state === "missing") {
+        // Armed too, so there is a path to write to; the timestamps start empty.
+        root.times = {}
+        root.timesLoaded = true
+        root.timesArmed = true
+        return
+      }
+      if (r.state !== "ok") return
+      var parsed = null
+      try { parsed = JSON.parse(r.text || "{}") } catch (e) { parsed = null }
+      root.times = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
+      root.timesLoaded = true
+      root.timesArmed = true
+      root.pruneTimes()
+    })
+  }
+
+  // Omarchy's colours, read the same bounded way.
+  function reloadTheme() {
+    root.readState("theme", 65536, "", function(r) {
+      if (r.state !== "ok") return
+      var next = {}
+      var lines = r.text.split("\n")
+      for (var i = 0; i < lines.length; i++) {
+        var m = lines[i].match(/^\s*([A-Za-z0-9_-]+)\s*=\s*["']?(#[0-9A-Fa-f]{6})/)
+        if (m) next[m[1]] = m[2]
+      }
+      root.palette = next
     })
   }
 
@@ -1748,6 +1796,7 @@ Item {
       root.catsError = "The plugin's data folder is missing or not safe to use, so saved clips are turned off."
     }
     // (Re)start the loads; the salt may have changed, so the history is read again.
+    root.historySig = ""
     root.reloadHistory()
     if (good) {
       root.reloadCats()
@@ -1757,131 +1806,30 @@ Item {
 
   Component.onCompleted: {
     root.runSetup()
-    themeFile.reload()
+    root.reloadTheme()
   }
 
-  FileView {
-    id: historyFile
-    // The path is set only after the file's size has been checked (see
-    // reloadHistory), so a file over the limit is never loaded at construction.
-    path: root.historyArmed ? root.historyPath : ""
-    watchChanges: true
-    atomicWrites: true
-    blockWrites: true
-    printErrors: false
-    onLoaded: {
-      var raw = text()
-      if (raw.length > root.maxFileBytes) return
-      root.loadHistory(raw)
-    }
-    // A missing file is an empty history; any other failure keeps what we had.
-    onLoadFailed: function(error) {
-      if (error === FileViewError.FileNotFound) root.loadHistory("[]")
-    }
-    onFileChanged: root.reloadHistory()
-  }
-
-  // A brand-new blocking reader per use: a long-lived one would hand back what
-  // it read when it was created, not what is on disk now.
-  Component {
-    id: freshReader
-    FileView {
-      blockLoading: true
-      printErrors: false
-    }
-  }
-
-  function readFresh(path) {
-    var fv = freshReader.createObject(root, { path: path })
-    var text = null
-    try { text = fv.text() } catch (e) { text = null }
-    fv.destroy()
-    return text
-  }
-
-  // Saved clips. atomicWrites writes a temp file next to it and renames it over.
+  // Saved clips and their timestamps: these two FileViews only WRITE (atomically, in OmaPegui's own folder).
+  // Nothing is read through a FileView: preload is off and nothing calls text().
   FileView {
     id: categoriesFile
     path: root.catsArmed ? root.categoriesPath : ""
+    preload: false
     atomicWrites: true
     // Synchronous, so the image cleanup that follows a save reads what was saved.
     blockWrites: true
     printErrors: false
     onSaved: root.saveOutcome = true
     onSaveFailed: root.saveOutcome = false
-    // Changes made by someone else (not our own write, which lands just before
-    // this fires) are re-read, with writes off until that read has finished.
-    watchChanges: true
-    onFileChanged: {
-      if (Date.now() - root.lastOwnWrite < 700) return
-      root.reloadCats()
-    }
-    onLoaded: {
-      var raw = text()
-      var d = raw.length > root.maxFileBytes ? null : Categories.parse(raw)
-      if (d === null) {
-        root.catsWritable = false
-        root.catsError = raw.length > root.maxFileBytes ? root.tooBigMessage : root.unreadableMessage
-      } else {
-        root.store = d
-        root.storeText = raw
-        root.catsWritable = true
-        root.catsError = ""
-      }
-      root.rebuildIfOpen()
-    }
-    onLoadFailed: function(error) {
-      if (error === FileViewError.FileNotFound) {
-        root.store = Categories.emptyData()
-        root.storeText = ""
-        root.catsWritable = true
-        root.catsError = ""
-      } else {
-        root.catsWritable = false
-        root.catsError = root.unreadableMessage
-      }
-      root.rebuildIfOpen()
-    }
   }
 
   FileView {
     id: timesFile
     path: root.timesArmed ? root.timesPath : ""
+    preload: false
     atomicWrites: true
     blockWrites: true
     printErrors: false
-    onLoaded: {
-      var parsed = null
-      var raw = text()
-      if (raw.length <= root.maxFileBytes) {
-        try { parsed = JSON.parse(raw || "{}") } catch (e) { parsed = null }
-      }
-      root.times = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
-      root.timesLoaded = true
-      root.pruneTimes()
-    }
-    onLoadFailed: function(error) {
-      // Only a missing file starts empty; an unreadable one is left alone.
-      if (error === FileViewError.FileNotFound) {
-        root.times = {}
-        root.timesLoaded = true
-      }
-    }
-  }
-
-  FileView {
-    id: themeFile
-    path: root.themeColorsPath
-    printErrors: false
-    onLoaded: {
-      var next = {}
-      var lines = text().split("\n")
-      for (var i = 0; i < lines.length; i++) {
-        var m = lines[i].match(/^\s*([A-Za-z0-9_-]+)\s*=\s*["']?(#[0-9A-Fa-f]{6})/)
-        if (m) next[m[1]] = m[2]
-      }
-      root.palette = next
-    }
   }
 
   Timer {

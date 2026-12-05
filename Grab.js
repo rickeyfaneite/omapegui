@@ -492,6 +492,19 @@ function parseProbe(text) {
   return out
 }
 
+// The answer of readstate.sh: a header line "OMAPEGUI-READ <state> [signature]", then (for "ok") the file's
+// bytes. Anything else, or an unknown state, is "unreadable" (fail closed).
+function parseRead(output) {
+  var s = String(output === undefined || output === null ? "" : output)
+  var nl = s.indexOf("\n")
+  var head = nl < 0 ? s : s.substring(0, nl)
+  var m = /^OMAPEGUI-READ (ok|unchanged|missing|toolarge|unreadable)(?: ([0-9]+:[0-9]+:[0-9]+))?$/.exec(head)
+  if (!m) return { state: "unreadable", text: "", sig: "" }
+  var text = m[1] === "ok" && nl >= 0 ? s.substring(nl + 1) : ""
+  if (m[1] === "ok" && !m[2]) return { state: "unreadable", text: "", sig: "" }
+  return { state: m[1], text: text, sig: m[2] || "" }
+}
+
 function imageInfo(item) {
   if (!item || item.kind !== "image" || !(item.width > 0) || !(item.height > 0)) return ""
   return item.width + " x " + item.height
@@ -529,7 +542,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, sizeWithinBudget: sizeWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, webpDims: webpDims, frameDims: frameDims, jpegFrameFromDesc: jpegFrameFromDesc, parseProbe: parseProbe, probeScript: probeScript, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, sizeWithinBudget: sizeWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, webpDims: webpDims, frameDims: frameDims, jpegFrameFromDesc: jpegFrameFromDesc, parseProbe: parseProbe, probeScript: probeScript, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo, parseRead: parseRead,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }

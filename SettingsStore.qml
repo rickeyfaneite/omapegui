@@ -5,7 +5,8 @@ import "Settings.js" as Settings
 
 // OmaPegui's settings: its own entry in ~/.config/omarchy/shell.json.
 //
-// Read with a read-only FileView (the shell offers plugins no read API), written
+// Read through the bounded reader the panel hands in (`reader`: one helper process, opened once, regular
+// files only, capped; the shell offers plugins no read API), written
 // only through the shell's own entry updater (shell.updateEntryInline), and a
 // write counts as saved only once the file is seen to hold it. shell.json itself
 // is never written from here.
@@ -60,7 +61,7 @@ QtObject {
     p[key] = value
     store.pending = p
     // The write itself is made from the file as it is read now (see loaded).
-    Qt.callLater(function() { if (store.inFlightText === "") file.reload() })
+    Qt.callLater(function() { if (store.inFlightText === "") store.reload() })
     return true
   }
 
@@ -80,7 +81,7 @@ QtObject {
     store.pending = {}
     try { store.shell.updateEntryInline(store.pluginId, next) } catch (e) { console.warn("omapegui settings: " + e) }
     confirmTimer.restart()
-    Qt.callLater(function() { file.reload() })
+    Qt.callLater(function() { store.reload() })
   }
 
   function loaded(text) {
@@ -109,21 +110,48 @@ QtObject {
       store.inFlightKnown = null
       store.pending = {}
       store.saveFailed()
-      file.reload()
+      store.reload()
     }
   }
 
-  property FileView file: FileView {
-    id: file
-    path: store.path
-    watchChanges: true
-    printErrors: false
-    onFileChanged: Qt.callLater(function() { file.reload() })
-    onLoaded: store.loaded(text())
-    onLoadFailed: {
-      store.readable = false
-      store.diskKnown = ({})
-      store.giveUp()
-    }
+  // The panel's bounded reader: reader(cb) calls cb({ state, text, sig }) (see readstate.sh).
+  property var reader: null
+  property bool active: false
+  property string lastSig: ""
+  property bool busy: false
+
+  // A forced read (after a change was asked for or written) never skips an unchanged file.
+  function reload() { store.readNow(true) }
+
+  function readNow(force) {
+    if (!store.reader) return
+    if (store.busy) { store.again = true; return }
+    store.busy = true
+    store.reader(force ? "" : store.lastSig, function(r) {
+      store.busy = false
+      if (r.state === "unchanged") {
+        // nothing new on disk
+      } else if (r.state === "ok") {
+        store.lastSig = r.sig
+        store.loaded(r.text)
+      } else {
+        store.lastSig = ""
+        store.readable = false
+        store.diskKnown = ({})
+        store.giveUp()
+      }
+      if (store.again) { store.again = false; store.readNow(true) }
+    })
   }
+  property bool again: false
+
+  // Changes made by someone else while the panel is open are picked up by a light poll (an unchanged file
+  // is not read at all).
+  property Timer pollTimer: Timer {
+    interval: 2500
+    repeat: true
+    running: store.active && store.reader !== null
+    onTriggered: store.readNow(false)
+  }
+  Component.onCompleted: Qt.callLater(function() { store.readNow(true) })
 }

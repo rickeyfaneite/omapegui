@@ -40,6 +40,7 @@ chk(){ # label expected_rc cmd...
   [[ $rc == $exp ]] && ok "$label (rc $rc)" || bad "$label (rc $rc, expected $exp)"
 }
 P="$SRC"
+printf '\x89PNG\r\n\x1a\nDATA' > "$T/png.bin"   # a PNG signature and a little data
 echo "---- put.sh"
 printf 'line1\nline2 --copy-only -kReturn' | "$P/put.sh" copy; [[ $? == 0 && $(cat $T/clip.out) == $'line1\nline2 --copy-only -kReturn' ]] && ok "copy keeps text, options inert" || bad copy
 grep -q "wl-copy args: $" $STUBLOG && ok "copy: wl-copy called without a type" || bad "copy args"
@@ -76,9 +77,9 @@ mv $S/images $S/images.real; ln -s $S/images.real $S/images; chk "images folder 
 mv $S/times.json $S/t.real; ln -s $S/t.real $S/times.json; chk "times.json symlink -> refused" 5 "$P/setup.sh"; rm $S/times.json; mv $S/t.real $S/times.json
 echo "---- img-save.sh"
 H=$(printf 'a%.0s' $(seq 1 64)); STOCK="$HOME/.local/state/omarchy/clipboard-images"
-printf 'PNGDATA' > "$STOCK/$H.png"
+cp "$T/png.bin" "$STOCK/$H.png"
 chk "save from stock folder" 0 "$P/img-save.sh" "$STOCK/$H.png" "$H.png"
-[[ $(cat $S/images/$H.png) == PNGDATA && $(mode $S/images/$H.png) == 600 ]] && ok "saved copy has the content, mode 600" || bad "saved copy"
+cmp -s "$S/images/$H.png" "$T/png.bin" && [[ $(mode $S/images/$H.png) == 600 ]] && ok "saved copy has the content, mode 600" || bad "saved copy"
 [[ -z $(ls -A $S/images | grep '^\.save') ]] && ok "no temp left" || bad "temp left"
 chk "bad name (path)" 1 "$P/img-save.sh" "$STOCK/$H.png" "../$H.png"
 chk "bad name (extension)" 1 "$P/img-save.sh" "$STOCK/$H.png" "$H.txt"
@@ -100,10 +101,10 @@ chk "dotfile name" 1 "$P/img-rm.sh" ".bashrc"
 [[ -e "$T/home/keepme" ]] && ok "outside file untouched" || bad "outside file deleted"
 mv $S/images $S/images.real; ln -s "$T/home" $S/images; printf z > "$T/home/$H.png"; chk "images folder is a symlink to elsewhere" 1 "$P/img-rm.sh" "$H.png"; [[ -e "$T/home/$H.png" ]] && ok "target of the symlink untouched" || bad "deleted through symlink"; rm $S/images; mv $S/images.real $S/images
 echo "---- img-put.sh"
-printf 'PNGDATA' > "$STOCK/$H.png"
+cp "$T/png.bin" "$STOCK/$H.png"
 : > $STUBLOG; rm -f $T/clip.out
 chk "paste image from stock folder" 0 "$P/img-put.sh" image/png "$STOCK/$H.png"
-grep -q "wl-copy args: --type image/png" $STUBLOG && [[ $(cat $T/clip.out) == PNGDATA ]] && ok "wl-copy got the type and the image bytes" || { bad "wl-copy call"; cat $STUBLOG; }
+grep -q "wl-copy args: --type image/png" $STUBLOG && cmp -s "$T/clip.out" "$T/png.bin" && ok "wl-copy got the type and the image bytes" || { bad "wl-copy call"; cat $STUBLOG; }
 grep -q "wtype args: -M shift -k Insert -m shift" $STUBLOG && ok "paste gesture sent after the copy" || bad "no paste gesture"
 grep -q "paste-file" $STUBLOG && bad "Omarchy's paste-file script was used" || ok "Omarchy's paste-file script is not used"
 : > $STUBLOG; chk "copy-only succeeds" 0 "$P/img-put.sh" --copy-only image/png "$STOCK/$H.png"
@@ -133,7 +134,7 @@ rm "$S"; mv $S.real $S
 echo "---- more setup.sh and img-save.sh"
 rm -rf "$HOME/.local/state/omarchy"; salt=$("$P/setup.sh"); rc=$?
 [[ $rc == 0 && ${#salt} == 48 && -d $HOME/.local/state/omarchy/omapegui/images ]] && ok "setup creates a missing Omarchy base folder" || bad "setup without base (rc $rc)"
-mkdir -p "$HOME/.local/state/omarchy/clipboard-images"; printf 'PNGDATA' > "$STOCK/$H.png"
+mkdir -p "$HOME/.local/state/omarchy/clipboard-images"; cp "$T/png.bin" "$STOCK/$H.png"
 mv "$HOME/.local/state/omarchy" "$HOME/.local/state/omarchy.real"; ln -s "$HOME/.local/state/omarchy.real" "$HOME/.local/state/omarchy"
 chk "base folder is a symlink -> setup refused" 3 "$P/setup.sh"
 rm "$HOME/.local/state/omarchy"; mv "$HOME/.local/state/omarchy.real" "$HOME/.local/state/omarchy"
@@ -146,7 +147,7 @@ chk "destination is a symlink to a directory -> refused" 1 "$P/img-save.sh" "$ST
 rm "$S/images/$H.png"
 mkdir "$S/images/$H.png"; chk "destination is a directory -> refused" 1 "$P/img-save.sh" "$STOCK/$H.png" "$H.png"; rmdir "$S/images/$H.png"
 printf 'OLD' > "$S/images/$H.png"; chk "destination is an existing regular file -> replaced" 0 "$P/img-save.sh" "$STOCK/$H.png" "$H.png"
-[[ $(cat "$S/images/$H.png") == PNGDATA ]] && ok "replaced with the new copy" || bad "not replaced"
+cmp -s "$S/images/$H.png" "$T/png.bin" && ok "replaced with the new copy" || bad "not replaced"
 echo "---- setup.sh removes old temp files only"
 "$P/setup.sh" >/dev/null
 OLD=$(date -v-5M +%Y%m%d%H%M 2>/dev/null || date -d '5 minutes ago' +%Y%m%d%H%M)
@@ -730,6 +731,105 @@ const G = require("./Grab.js"); const m = G.parseProbe(process.argv[1])
 for (const n of ["lossless.webp","png.png"]) { const e = m[process.env.PF + "/" + n]; console.log(n + "=" + (!e ? "failed" : G.cardPreviewable(e.desc, e.head) ? "ok" : "none")) }
 ' "$out2" | tr '\n' ' ')
 [[ $verdicts2 == "lossless.webp=failed png.png=failed " ]] && ok "no od: without the head bytes no size can be validated, so WebP and PNG get no preview (fail closed)" || { bad "no-od probe"; echo "$verdicts2"; }
+
+echo "---- readstate.sh: bounded reads of files that are not ours to trust"
+RS="$P/readstate.sh"; OM="$HOME/.local/state/omarchy"; HF="$OM/clipboard-history.json"
+within() { # SECONDS CMD...: run it under an alarm; rc 142 means it hung
+  local secs=$1; shift; perl -e 'alarm shift; exec @ARGV' "$secs" "$@"; }
+hdr() { head -n 1 | cut -d' ' -f2; }
+rm -rf "$HF"; printf '[{"type":"text","text":"hello"}]' > "$HF"
+out=$("$RS" history 1000); [[ $(printf '%s' "$out" | hdr) == ok && $(printf '%s' "$out" | tail -n +2) == '[{"type":"text","text":"hello"}]' ]] && ok "history: a normal file is returned (header ok, then the bytes)" || { bad "history normal"; echo "$out"; }
+sig=$("$RS" history 1000 | head -n 1 | cut -d' ' -f3)
+[[ $("$RS" history 1000 "$sig" | hdr) == unchanged && $("$RS" history 1000 "$sig" | wc -l | tr -d ' ') == 1 ]] && ok "history: an unchanged signature sends no content" || bad "unchanged"
+[[ $("$RS" history 1000 "9:9:9" | hdr) == ok ]] && ok "history: a different signature reads again" || bad "other sig"
+sz=$(wc -c < "$HF" | tr -d ' ')
+[[ $("$RS" history $sz | hdr) == ok ]] && ok "history: exactly at the cap is accepted" || bad "at cap"
+[[ $("$RS" history $((sz - 1)) | hdr) == toolarge ]] && ok "history: one byte over the cap is toolarge" || bad "cap+1"
+[[ $("$RS" history $((sz - 1)) | wc -l | tr -d ' ') == 1 ]] && ok "history: a too large file sends no content" || bad "toolarge content"
+rm -f "$HF"; [[ $("$RS" history 1000 | hdr) == missing ]] && ok "history: no file -> missing" || bad missing
+mkfifo "$HF"; st=$(date +%s); r=$(within 5 "$RS" history 1000 | hdr); rc=$?; el=$(( $(date +%s) - st ))
+[[ $r == unreadable && $el -le 1 ]] && ok "history: a FIFO is unreadable and returns at once ($el s)" || bad "FIFO history ($r, $el s)"
+# a FIFO with a writer that never writes must not hang either
+( sleep 4 > "$HF" ) & wp=$!; sleep 0.2; st=$(date +%s); r=$(within 5 "$RS" history 1000 | hdr); el=$(( $(date +%s) - st ))
+[[ $r == unreadable && $el -le 1 ]] && ok "history: a FIFO with an idle writer does not block either" || bad "FIFO with writer ($r, $el s)"
+kill $wp 2>/dev/null; wait $wp 2>/dev/null; rm -f "$HF"
+ln -s /etc/hosts "$HF"; [[ $("$RS" history 100000 | hdr) == unreadable ]] && ok "history: a symlink is unreadable" || bad "symlink"; rm -f "$HF"
+mkdir "$HF"; [[ $("$RS" history 100000 | hdr) == unreadable ]] && ok "history: a directory is unreadable" || bad "dir"; rmdir "$HF"
+printf '[]' > "$HF"; [[ $("$RS" nonsense 100 | hdr) == unreadable && $("$RS" history abc | hdr) == unreadable && $("$RS" history -5 | hdr) == unreadable && $("$RS" history 99999999999 | hdr) == unreadable ]] && ok "an unknown kind or a bad cap is refused" || bad "bad args"
+mv "$OM" "$OM.real"; ln -s "$OM.real" "$OM"; [[ $("$RS" history 100 | hdr) == unreadable ]] && ok "history: the omarchy folder as a symlink is unreadable" || bad "folder symlink"; rm "$OM"; mv "$OM.real" "$OM"
+mv "$OM/omapegui" "$OM/omapegui.real"; ln -s "$OM/omapegui.real" "$OM/omapegui"; [[ $("$RS" categories 100 | hdr) == unreadable ]] && ok "categories: the plugin folder as a symlink is unreadable" || bad "state symlink"; rm "$OM/omapegui"; mv "$OM/omapegui.real" "$OM/omapegui"
+for k in categories times; do
+  f="$OM/omapegui/$k.json"; rm -rf "$f"; mkfifo "$f"; st=$(date +%s); r=$(within 5 "$RS" $k 1000 | hdr); el=$(( $(date +%s) - st ))
+  [[ $r == unreadable && $el -le 1 ]] && ok "$k: a FIFO is unreadable and returns at once" || bad "FIFO $k ($r)"; rm -f "$f"
+  printf '{}' > "$f"; [[ $("$RS" $k 100 | hdr) == ok ]] && ok "$k: a normal file is read" || bad "$k normal"; rm -f "$f"
+  [[ $("$RS" $k 100 | hdr) == missing ]] && ok "$k: no file -> missing" || bad "$k missing"
+done
+# the theme file lives behind a link to the chosen theme folder: followed, but still bounded and regular-only
+mkdir -p "$OM/themes/t1" "$OM/current"; printf 'background = "#112233"\n' > "$OM/themes/t1/colors.toml"; ln -sfn "$OM/themes/t1" "$OM/current/theme"
+[[ $("$RS" theme 1000 | hdr) == ok && $("$RS" theme 5 | hdr) == toolarge ]] && ok "theme: read through the theme link, and capped" || bad "theme"
+rm "$OM/themes/t1/colors.toml"; mkfifo "$OM/themes/t1/colors.toml"; r=$(within 5 "$RS" theme 1000 | hdr); [[ $r == unreadable ]] && ok "theme: a FIFO is unreadable" || bad "theme FIFO ($r)"; rm -rf "$OM/themes" "$OM/current"
+# shell.json (the shell's own configuration): read the same bounded way, a linked file followed
+mkdir -p "$HOME/.config/omarchy"; SJ="$HOME/.config/omarchy/shell.json"; printf '{"plugins":{}}' > "$T/real-shell.json"; ln -sf "$T/real-shell.json" "$SJ"
+[[ $("$RS" shell 1000 | hdr) == ok && $("$RS" shell 5 | hdr) == toolarge ]] && ok "shell: a linked shell.json is read, and capped" || bad "shell"
+rm -f "$SJ"; mkfifo "$SJ"; st=$(date +%s); r=$(within 5 "$RS" shell 1000 | hdr); el=$(( $(date +%s) - st )); [[ $r == unreadable && $el -le 1 ]] && ok "shell: a FIFO is unreadable and returns at once" || bad "shell FIFO ($r)"; rm -f "$SJ"
+[[ $("$RS" shell 1000 | hdr) == missing ]] && ok "shell: no file -> missing" || bad "shell missing"
+# a file that grows while it is read: the bytes actually read are capped whatever the size said at open
+printf '[' > "$HF"; ( for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do head -c 262144 /dev/zero | tr '\0' ' ' >> "$HF"; done ) & gp=$!
+bigger=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do n=$("$RS" history 500000 | tail -n +2 | wc -c | tr -d ' '); (( n > 500000 )) && bigger=1; done; wait $gp 2>/dev/null
+[[ $bigger == 0 ]] && ok "history: a growing file never yields more than the cap" || bad "growing file exceeded the cap"
+rm -f "$HF"
+# the bytes-read limit itself, with a source that never ends (a pipe: no size to trust)
+python3 - "$SRC" <<'PY' && ok "imgio.read_chunks stops an endless source at the cap and never hands over more than the cap" || bad "read_chunks limit"
+import os, sys, threading
+sys.path.insert(0, sys.argv[1])
+import imgio
+r, w = os.pipe()
+def feed():
+    try:
+        while True: os.write(w, b"x" * 65536)
+    except OSError: pass
+threading.Thread(target=feed, daemon=True).start()
+seen = []
+res = imgio.read_chunks(r, 100000, lambda b: seen.append(len(b)))
+assert res is None and sum(seen) <= 100000, (res, sum(seen))
+r2, w2 = os.pipe(); os.write(w2, b"y" * 1000); os.close(w2)
+seen2 = []
+assert imgio.read_chunks(r2, 1000, lambda b: seen2.append(len(b))) == 1000 and sum(seen2) == 1000
+r3, w3 = os.pipe(); os.write(w3, b"y" * 1001); os.close(w3)
+assert imgio.read_chunks(r3, 1000, lambda b: None) is None
+PY
+
+echo "---- img-save.sh and img-put.sh: one open, a hard byte limit"
+IMG="$S/images"; STK="$HOME/.local/state/omarchy/clipboard-images"; mkdir -p "$STK"
+mkpng() { { cat "$T/png.bin"; head -c "$1" /dev/zero; } > "$2"; }       # PNG signature + DATA + N zero bytes
+N1=$(printf 'e%.0s' $(seq 1 64)); N2=$(printf 'f%.0s' $(seq 1 64))
+# a FIFO as the source: refused at once, nothing written, wl-copy never called
+mkfifo "$STK/$N1.png"; st=$(date +%s); within 5 "$P/img-save.sh" "$STK/$N1.png" "$N1.png"; rc=$?; el=$(( $(date +%s) - st ))
+[[ $rc == 1 && $el -le 1 && ! -e $IMG/$N1.png ]] && ok "img-save: a FIFO source returns at once ($el s) and saves nothing" || bad "save FIFO rc=$rc el=$el"
+: > $STUBLOG; st=$(date +%s); within 5 "$P/img-put.sh" image/png "$STK/$N1.png"; rc=$?; el=$(( $(date +%s) - st ))
+[[ $rc == 1 && $el -le 1 ]] && ! grep -q "wl-copy" $STUBLOG && ok "img-put: a FIFO source returns at once and wl-copy is never called" || bad "put FIFO rc=$rc el=$el"
+rm -f "$STK/$N1.png"
+# a symlink, a directory, a swapped-in link
+echo outside > "$T/o.png"; ln -s "$T/o.png" "$STK/$N1.png"; chk "img-save: a symlink source is refused" 1 "$P/img-save.sh" "$STK/$N1.png" "$N1.png"; chk "img-put: a symlink source is refused" 1 "$P/img-put.sh" image/png "$STK/$N1.png"; rm -f "$STK/$N1.png"
+mkdir "$STK/$N1.png"; chk "img-save: a directory source is refused" 1 "$P/img-save.sh" "$STK/$N1.png" "$N1.png"; rmdir "$STK/$N1.png"
+# the byte cap: 8 MiB exactly is fine, one byte more is not (by size), and nothing partial is left
+CAPB=8388608; need=$(( CAPB - $(wc -c < "$T/png.bin") ))
+mkpng "$need" "$STK/$N1.png"; [[ $(wc -c < "$STK/$N1.png" | tr -d ' ') == $CAPB ]] || bad "fixture size"
+chk "img-save: a file of exactly 8 MiB is saved" 0 "$P/img-save.sh" "$STK/$N1.png" "$N1.png"; [[ $(wc -c < "$IMG/$N1.png" | tr -d ' ') == $CAPB ]] && ok "the saved copy has every byte" || bad "cap copy size"
+: > $STUBLOG; rm -f "$T/clip.out"; chk "img-put: a file of exactly 8 MiB is copied" 0 "$P/img-put.sh" --copy-only image/png "$STK/$N1.png"; [[ $(wc -c < "$T/clip.out" | tr -d ' ') == $CAPB ]] && ok "wl-copy received every byte" || bad "put cap size"
+rm -f "$IMG/$N1.png"
+mkpng "$(( need + 1 ))" "$STK/$N2.png"
+chk "img-save: one byte over 8 MiB is refused" 1 "$P/img-save.sh" "$STK/$N2.png" "$N2.png"
+[[ ! -e $IMG/$N2.png && -z $(ls -A "$IMG" | grep '^\.save') ]] && ok "img-save over the cap: no destination and no partial temp file" || bad "partial left"
+: > $STUBLOG; chk "img-put: one byte over 8 MiB is refused" 1 "$P/img-put.sh" image/png "$STK/$N2.png"; grep -q wl-copy $STUBLOG && bad "wl-copy ran for an oversized image" || ok "img-put over the cap: wl-copy never called"
+rm -f "$STK/$N2.png"
+# the signature is checked on the same descriptor: a file that is not what its name says is refused
+printf 'GIF89a-not-a-png' > "$STK/$N2.png"; chk "img-save: GIF bytes under a .png name are refused" 1 "$P/img-save.sh" "$STK/$N2.png" "$N2.png"; chk "img-put: GIF bytes as image/png are refused" 1 "$P/img-put.sh" image/png "$STK/$N2.png"
+printf 'GIF89a-ok' > "$STK/$N2.png"; chk "img-put: the same bytes as image/gif are accepted" 0 "$P/img-put.sh" --copy-only image/gif "$STK/$N2.png"
+printf '\xff\xd8\xffjpegdata' > "$STK/$N2.png"; chk "img-save: JPEG bytes saved as .jpg" 0 "$P/img-save.sh" "$STK/$N2.png" "$N2.jpg"; chk "img-save: the same JPEG bytes as .png are refused" 1 "$P/img-save.sh" "$STK/$N2.png" "$N2.png"
+printf 'RIFF\x04\0\0\0WEBPdata' > "$STK/$N2.png"; chk "img-save: WebP bytes saved as .webp" 0 "$P/img-save.sh" "$STK/$N2.png" "$N2.webp"
+rm -f "$STK/$N2.png" "$IMG/$N2.jpg" "$IMG/$N2.webp"
+[[ -z $(ls -A "$IMG" | grep '^\.save') ]] && ok "no temporary save file is left behind by any of the above" || bad "temp save file left"
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"
