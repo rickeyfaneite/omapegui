@@ -290,11 +290,17 @@ function clipRow(clip, imagesDir) {
   }
 }
 
+// Only a saved clip (OmaPegui's own data) can be deleted from the panel. Omarchy's clipboard history
+// belongs to Omarchy's own plugin: OmaPegui reads it and never writes it.
+function canDelete(target) {
+  return !!target && typeof target.clipId === "string" && target.clipId !== ""
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     colorCycle: colorCycle, emptyData: emptyData, parse: parse, newId: newId, find: find,
     addCategory: addCategory, renameCategory: renameCategory, recolorCategory: recolorCategory, moveCategory: moveCategory,
     deleteCategory: deleteCategory, addClip: addClip, removeClip: removeClip, moveClip: moveClip,
-    clipIndex: clipIndex, setClipName: setClipName, clipHaystack: clipHaystack, cleanName: cleanName, maxClipNameLength: maxClipNameLength, clipRow: clipRow, findClip: findClip, orphanedImages: orphanedImages, utf8Length: utf8Length, maxClipBytes: maxClipBytes, maxStoreBytes: maxStoreBytes, maxCategories: maxCategories, serialize: serialize
+    canDelete: canDelete, clipIndex: clipIndex, setClipName: setClipName, clipHaystack: clipHaystack, cleanName: cleanName, maxClipNameLength: maxClipNameLength, clipRow: clipRow, findClip: findClip, orphanedImages: orphanedImages, utf8Length: utf8Length, maxClipBytes: maxClipBytes, maxStoreBytes: maxStoreBytes, maxCategories: maxCategories, serialize: serialize
   }
 }

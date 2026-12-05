@@ -16,7 +16,7 @@ OmaPegui is a clipboard history panel for the Omarchy shell. It slides up from t
 - Each card shows what kind of item it is (text, link, image, color, code, files), how long ago it was copied, a preview, and a size.
 - Type anywhere to filter. The search runs inside the tab that is open.
 - Click a card to copy it and close the panel. Press Enter to paste it into the window that had focus.
-- Right-click a card for Paste, Copy, Paste as plain text, Open link, Save to category, and Delete.
+- Right-click a card for Paste, Copy, Paste as plain text, Open link, Save to category, and Delete (saved clips only).
 - Categories: save clips into named, colored tabs. A saved clip is its own copy, so it stays after Omarchy trims its history.
 - Settings: manage your categories, pick a size, choose the tab it opens on and how many cards a tab lists.
 - Keyboard and mouse both work for everything, including the menus.
@@ -70,7 +70,7 @@ You can also toggle the panel from a terminal with `omarchy-shell shell toggle i
 | Enter | Paste the selected card into the window that had focus |
 | Ctrl+1 to Ctrl+9 | Paste the nth card of the ones currently in view |
 | Ctrl+, or the gear | Open Settings; Esc goes back |
-| Delete | Delete the selected entry from the history, or remove it from the category |
+| Delete | Delete the selected saved clip (does nothing on History cards: Omarchy owns that history) |
 | Esc | Clear the search; with nothing to clear, close the panel |
 | Backspace, Ctrl+Backspace, Ctrl+U | Edit the search text (one character, one word, everything) |
 | Tab, Shift+Tab, Ctrl+Left, Ctrl+Right | Switch between History and the categories |
@@ -170,6 +170,7 @@ A selection that a password manager marks as sensitive (the `x-kde-passwordManag
 - `times.json` does not contain clipboard text. Its labels are a keyed hash of a short prefix of each entry and its length, keyed with the random salt. Someone who can read the folder can read the salt too, so the folder permissions are what protect it. Deleting `salt` only loses the old "x ago" labels.
 - Images are measured from their header before they are staged or previewed (at most 25 megapixels and 12000 px per side), so a small file that declares enormous dimensions never reaches the shell's image decoder; the preview is decoded off the UI thread, an image can never exceed 25 megapixels (about 100 MB while decoding), and a JPEG preview is additionally scaled while decoding. The pixel budget trusts the image header: it is a guard against careless or hostile files, not a decoder's verdict.
 - A JPEG whose first frame header sits after more than 64 KiB of metadata shows "No preview" on cards (it is still saved and can be copied back).
+- OmaPegui only reads Omarchy's clipboard history and never writes to it (the built-in clipboard plugin is its only writer). To delete a history entry, for example a sensitive one, use Omarchy's own clipboard panel. Saved clips are OmaPegui's own data and can be deleted from it.
 - A card's preview size is validated per format from the file's own bytes (PNG header, JPEG frame header walked from its markers, WebP chunk header) and must match what `file` reports; a JPEG's pixel density or Exif thumbnail size is never taken as its size, and any doubt means no preview.
 - Copy to category sends no keystroke or anything else to other windows by default (the Ctrl+C option is opt-in and described above). Text is never typed into a window key by key. Paste and Paste as plain text both put the text on the clipboard and send Shift+Insert, so the receiving program's own paste handling applies (for example bracketed paste in a terminal).
 - The helper scripts only touch Omarchy's `clipboard-images` folder and the plugin's own `images` folder. They refuse symlinks, files outside those folders, and file names that are not of the form Omarchy generates. Images are pasted or saved only if they are PNG, JPEG, WebP or GIF.
@@ -179,7 +180,6 @@ A selection that a password manager marks as sensitive (the `x-kde-passwordManag
 
 ## Known limitations
 
-- Deleting an entry from the history rewrites Omarchy's history file. A capture that lands in the very same instant can be lost. The built-in panel has the same window.
 - Paste goes to whichever window has focus when the paste fires, a fraction of a second after the panel closes. If you change focus in that moment, it goes there.
 - File reads and writes are synchronous, so a very large saved set can make the shell pause briefly while it is saved.
 - The shell does not reload a plugin when its files change. After updating the plugin, restart the shell with `omarchy restart shell`.

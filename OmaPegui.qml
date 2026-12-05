@@ -549,34 +549,6 @@ Item {
     root.tightenSoon()
   }
 
-  // Delete from the stock history, safely: check its size, read the file as it is
-  // now, drop only the entry whose complete content is the held snapshot's, and
-  // write it back atomically. The plugin's own copy of the history is never
-  // written over the file.
-  function deleteHistoryEntry(t, done) {
-    if (!t || t.clipId) return
-    root.fileSize(root.historyPath, function(info) {
-      if (info.state !== "size" || info.size > root.maxFileBytes) return
-      var raw = root.readFresh(root.historyPath)
-      if (raw === null || raw.length > ClipboardHistory.maxFileBytes) return
-      var arr
-      try { arr = JSON.parse(raw) } catch (e) { return }
-      if (!Array.isArray(arr)) return
-      var want = t.entryType === "image" ? { type: "image", path: t.path } : { type: "text", text: t.text }
-      var at = -1
-      for (var i = 0; i < arr.length; i++) {
-        var n = ClipboardHistory.normalizeEntry(arr[i])
-        if (n && ClipboardHistory.sameEntry(n, want)) { at = i; break }
-      }
-      // Already gone (or the file moved on): nothing to do.
-      if (at < 0) return
-      arr.splice(at, 1)
-      historyFile.setText(JSON.stringify(arr, null, 2) + "\n")
-      if (done) done()
-      historyFile.reload()
-    })
-  }
-
   // ---------------------------------------------------------------- rows
   function rebuildIfOpen() {
     if (root.opened) root.rebuild(false, false)
@@ -1006,22 +978,15 @@ Item {
     root.removeTarget(t)
   }
 
+  // Only saved clips can be removed here. Omarchy's own clipboard history is read-only for
+  // OmaPegui (its plugin is the only writer of that file).
   function removeTarget(t) {
-    if (!t) return
+    if (!Categories.canDelete(t)) return
     // After a removal the selection goes to the neighbour, not to nothing.
     var keep = root.selectedIndex
-    var rowAtStart = (keep >= 0 && keep < root.rows.length) ? root.rows[keep] : null
-    if (t.clipId) {
-      root.removeClipTarget(t)
-      root.pendingSelect = keep
-      root.rebuildIfOpen()
-    } else {
-      root.deleteHistoryEntry(t, function() {
-        // Only if the selection is still on the card the delete started from;
-        // if the user moved meanwhile, that choice stands.
-        if (rowAtStart && root.selectedIndex === keep && root.rows[keep] === rowAtStart) root.pendingSelect = keep
-      })
-    }
+    root.removeClipTarget(t)
+    root.pendingSelect = keep
+    root.rebuildIfOpen()
   }
 
   // ---------------------------------------------------------------- categories
@@ -1351,7 +1316,7 @@ Item {
       if (!root.filterText && at >= 0 && at < count - 1) items.push({ id: "right", label: "Move right", hint: "Shift+→" })
       items.push({ id: "remove", label: "Remove from this category" })
     }
-    items.push({ id: "delete", label: "Delete", hint: "Del", danger: true })
+    if (Categories.canDelete(t)) items.push({ id: "delete", label: "Delete", hint: "Del", danger: true })
     return items
   }
 

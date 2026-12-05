@@ -475,6 +475,32 @@ test("a finished save acts on its own item, and touches the picker or clipboard 
   assert.deepStrictEqual(G.resultActions(false, null, 3, 3), { ui: true, copyToClipboard: false, cleanupImage: false })
 })
 
+test("OmaPegui never writes Omarchy's clipboard history; History rows have no delete action", () => {
+  // the rule itself
+  assert.strictEqual(K.canDelete({ clipId: "c1", catId: "a" }), true)
+  for (const t of [null, undefined, {}, { clipId: "" }, { clipId: 5 }, { entryType: "text", text: "secret" }, { entryType: "image", path: "/x/y.png" }, "clip"]) assert.strictEqual(K.canDelete(t), false, JSON.stringify(t))
+  // source level: no write path to the stock history file or the stock images folder
+  const qml = fs.readFileSync(path.join(root, "OmaPegui.qml"), "utf8")
+  assert.ok(!/deleteHistoryEntry/.test(qml), "deleteHistoryEntry is gone")
+  assert.ok(!/historyFile\s*\.\s*(setText|writeText|write)\b/.test(qml), "no write through historyFile")
+  assert.ok(/id:\s*historyFile[\s\S]{0,400}blockWrites:\s*true/.test(qml), "the history FileView blocks writes")
+  assert.ok(!/setText\([^)]*historyPath/.test(qml), "no setText on historyPath")
+  assert.ok(!/(writeFile|writeText|runCmd|runCapture)[^\n]*historyPath/.test(qml), "historyPath is never an argument of a writer")
+  const writers = (qml.match(/\b\w+\.setText\(/g) || []).map(w => w.replace(".setText(", ""))
+  for (const w of writers) assert.ok(["categoriesFile", "timesFile"].includes(w), "unexpected file writer in OmaPegui.qml: " + w)
+  // no helper script touches the stock history or deletes inside the stock images folder
+  for (const f of fs.readdirSync(root).filter(n => n.endsWith(".sh"))) {
+    const src = fs.readFileSync(path.join(root, f), "utf8")
+    assert.ok(!/clipboard-history/.test(src), f + " does not mention the stock history file")
+    if (f !== "img-save.sh" && f !== "img-put.sh") assert.ok(!/clipboard-images/.test(src), f + " does not touch the stock images folder")
+    for (const line of src.split("\n")) if (/clipboard-images/.test(line) && !/^\s*#/.test(line)) assert.ok(!/\b(rm|mv|truncate|dd)\b|>\s*\S*clipboard-images/.test(line), f + ": " + line)
+  }
+  // the menu: Delete only for saved clips
+  const menu = qml.slice(qml.indexOf("function cardMenuItems"), qml.indexOf("function saveSubItems"))
+  assert.ok(/if \(Categories\.canDelete\(t\)\) items\.push\(\{ id: "delete"/.test(menu), "the Delete entry is guarded by canDelete")
+  assert.ok(/function removeTarget\(t\) \{\s*if \(!Categories\.canDelete\(t\)\) return/.test(qml), "removeTarget refuses history rows")
+})
+
 test("the picker names the source, the nothing-to-save cases, and previews the first lines", () => {
   assert.strictEqual(G.sourceLabel({ src: "primary" }), "Selection")
   assert.strictEqual(G.sourceLabel({ src: "copied" }), "Copied")
