@@ -65,6 +65,10 @@ echo x > "$T/outside.txt"; chmod 644 "$T/outside.txt"; ln "$T/outside.txt" $S/im
 "$P/setup.sh" >/dev/null; [[ $(mode "$T/outside.txt") == 644 ]] && ok "hard-linked image: mode left alone" || bad "hardlinked image chmod-ed"
 rm -f $S/images/linked.png
 echo '{}' > $S/times.json; ln $S/times.json "$T/times.link"; chk "hard-linked state file -> refused" 5 "$P/setup.sh"; rm -f "$T/times.link"
+# A symlink among the saved images (or a FIFO) is never followed or opened for a mode change
+ln -s "$T/outside.txt" $S/images/sym.png; mkfifo $S/images/pipe.png
+"$P/setup.sh" >/dev/null; rc=$?; [[ $rc == 0 && $(mode "$T/outside.txt") == 644 ]] && ok "symlink and FIFO among the images: skipped, target mode untouched" || bad "symlink/fifo images rc=$rc"
+rm -f $S/images/sym.png $S/images/pipe.png
 chmod 755 $S; "$P/setup.sh" >/dev/null; [[ $(mode $S) == 700 ]] && ok "state folder re-set to 700" || bad "dir re-set"
 rm $S/images/x.png
 mv $S $S.real; ln -s $S.real $S; chk "state folder is a symlink -> refused" 3 "$P/setup.sh"; rm $S; mv $S.real $S
