@@ -540,10 +540,14 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   assert.strictEqual(G.cardNoPreviewNote(WEBP, VP8X_ANIM), "No preview (WebP)")
   assert.strictEqual(G.cardNoPreviewNote("", ""), "No preview")
   // the probe's lines
-  const line = (p, d, head) => [p, "1234", "1700000000", head, d].join("\t")
-  const pp = G.parseProbe([line("/a.png", PNG, ""), line("/b.webp", WEBP, VP8L), "/c\t", "short\t1\t2", line("/d.bin", "data", "0 0 0 0 0 0 0 0 0"), ""].join("\n"))
+  const line = (p, d, head, sof) => [p, "1234", "1700000000", head, sof || "", d].join("\t")
+  const be32 = n => [Math.floor(n / 16777216) % 256, Math.floor(n / 65536) % 256, Math.floor(n / 256) % 256, n % 256].join(" ")
+  const pngHead = (w, h) => "73 72 68 82 " + be32(w) + " " + be32(h) + " 8 2 0 0 0 1 2 3 4"      // IHDR + width + height + the rest (19 bytes)
+  const pngDesc = (w, h) => "PNG image data, " + w + " x " + h + ", 8-bit/color RGB, non-interlaced"
+  const vp8lPre = (w, h) => { const v = (w - 1) + (h - 1) * 16384; return ["86 80 56 76 16 0 0 0 47", v % 256, Math.floor(v / 256) % 256, Math.floor(v / 65536) % 256, Math.floor(v / 16777216) % 256, "0 0 0 0 0 0"].join(" ") }
+  const pp = G.parseProbe([line("/a.png", pngDesc(800, 600), pngHead(800, 600)), line("/b.webp", WEBP, vp8lPre(100, 100)), "/c\t", "short\t1\t2", line("/d.bin", "data", "0 0 0 0 0 0 0 0 0"), ""].join("\n"))
   assert.deepStrictEqual(Object.keys(pp).sort(), ["/a.png", "/b.webp"])
-  assert.deepStrictEqual(pp["/b.webp"], { bytes: 1234, mtime: 1700000000000, width: 100, height: 100, desc: WEBP, head: VP8L })
+  assert.deepStrictEqual(pp["/b.webp"], { bytes: 1234, mtime: 1700000000000, width: 100, height: 100, desc: WEBP, head: vp8lPre(100, 100) })
   assert.strictEqual(G.parseProbe(undefined) && Object.keys(G.parseProbe(undefined)).length, 0)
   // real libmagic wording: lossless prints NO dimensions, so they come from the VP8L header bytes
   const REAL_LOSSLESS = "RIFF (little-endian) data, WebP image, lossless"
@@ -571,6 +575,61 @@ test("the picker names the source, the nothing-to-save cases, and previews the f
   e = one(REAL_ANIM, vp8x(64, 64, 18)); assert.deepStrictEqual([e.width, e.height, G.cardPreviewable(e.desc, e.head)], [64, 64, false])   // dims from file, animated stays no preview
   e = one(REAL_LOSSY, "86 80 56 32 20 0 0 0 144 1 0 157 1 42 1 0 1 0 0"); assert.deepStrictEqual([e.width, e.height, G.cardPreviewable(e.desc, e.head)], [1, 1, true])
   assert.strictEqual(G.cardKind ? G.cardKind(REAL_LOSSLESS) : "webp", "webp")
+  // ---- validated frame sizes, with REAL libmagic strings
+  const JFIF = (dens, frame) => "JPEG image data, JFIF standard 1.01, resolution (DPI), density " + dens + ", segment length 16, baseline, precision 8, " + frame + ", components 3"
+  const jp = (desc, sof) => G.parseProbe(line("/j.jpg", desc, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0", sof))["/j.jpg"]
+  let j = jp(JFIF("72x72", "800x600"), "800x600"); assert.deepStrictEqual([j.width, j.height, G.cardPreviewable(j.desc, j.head)], [800, 600, true])
+  // density 1x1 must never be taken as the frame
+  j = jp(JFIF("1x1", "40000x30000"), "40000x30000"); assert.deepStrictEqual([j.width, j.height], [40000, 30000])           // the frame; the pixel limit then refuses it
+  assert.ok(j.width * j.height > 40000000, "over the preview pixel limit")
+  assert.strictEqual(jp(JFIF("1x1", "40000x30000"), "1x1"), undefined)                                                   // header says 1x1: disagree
+  assert.strictEqual(jp(JFIF("1x1", "1x1"), "40000x30000"), undefined)                                                    // libmagic says 1x1, the markers say 40000x30000
+  assert.strictEqual(jp(JFIF("72x72", "800x600"), ""), undefined)                                                         // no SOF read: no size
+  assert.strictEqual(jp(JFIF("72x72", "800x600"), "800x601"), undefined)
+  assert.strictEqual(jp(JFIF("72x72", "800x600"), "junk"), undefined)
+  // Exif thumbnail inside brackets, and its size elsewhere
+  const EXIF = "JPEG image data, Exif standard: [TIFF image data, little-endian, direntries=12, manufacturer=Canon, orientation=upper-left, xresolution=170, yresolution=178, resolutionunit=2, thumbnail 160x120, width=6000], baseline, precision 8, 6000x4000, components 3"
+  j = jp(EXIF.replace("thumbnail 160x120, ", ""), "6000x4000"); assert.deepStrictEqual([j.width, j.height, G.cardPreviewable(j.desc, j.head)], [6000, 4000, true])
+  assert.strictEqual(jp("JPEG image data, Exif standard: [TIFF image data, thumbnail 160x120], baseline, precision 8, 160x120, components 3, thumbnail", "160x120"), undefined)   // the word thumbnail outside brackets
+  assert.strictEqual(jp("JPEG image data, Exif standard: [TIFF image data, baseline, precision 8, 160x120, components 3], baseline, precision 8, 6000x4000, components 3", "6000x4000").width, 6000)   // bracketed one ignored
+  assert.strictEqual(jp("JPEG image data, Exif standard: [TIFF image data, baseline, precision 8, 160x120, components 3], baseline, precision 8, 6000x4000, components 3", "160x120"), undefined)
+  // progressive, and the libmagic wording variants
+  j = jp("JPEG image data, JFIF standard 1.01, aspect ratio, density 1x1, segment length 16, progressive, precision 8, 1920x1080, components 3", "1920x1080"); assert.deepStrictEqual([j.width, j.height], [1920, 1080])
+  j = jp("JPEG image data, baseline, precision 8, 640 x 480, components 1", "640x480"); assert.deepStrictEqual([j.width, j.height], [640, 480])
+  // crafted descriptions: several NxM tokens in different orders, quoted comments, stray sizes
+  assert.strictEqual(jp("JPEG image data, JFIF standard 1.01, baseline, precision 8, 1x1, components 3, 40000x30000", "1x1"), undefined)            // a size after the frame
+  assert.strictEqual(jp("JPEG image data, baseline, precision 8, 100x100, components 3, baseline, precision 8, 200x200, components 3", "200x200"), undefined)   // two candidates
+  assert.strictEqual(jp("JPEG image data, density 1x1, components 3", "1x1"), undefined)                                  // density is not a frame field
+  assert.strictEqual(jp("JPEG image data, JFIF standard 1.01, baseline, precision 8, -25536x30000, components 3", "40000x30000"), undefined)   // libmagic's signed 16-bit misreading of a 40000-wide frame (seen on macOS)
+  assert.strictEqual(jp("JPEG image data, comment: \"x, 1x1, components 3, y\", baseline, precision 8, 800x600, components 3", "800x600").width, 800)   // quoted text ignored
+  assert.strictEqual(jp("JPEG image data, comment: \"x\", 1x1, components 3, baseline, precision 8, 800x600, components 3", "800x600"), undefined)    // injected candidate outside quotes
+  assert.strictEqual(jp("JPEG image data, 4000x3000, components 3, 1x1, components 3", "4000x3000"), undefined)
+  assert.strictEqual(jp("JPEG image data, baseline, precision 8, 4000x3000", "4000x3000"), undefined)                      // no components field
+  assert.strictEqual(jp("JPEG image data, baseline, precision 8, 4000x3000, components", "4000x3000"), undefined)
+  // PNG: the description and the IHDR bytes must agree; only the stated shape counts
+  let n = G.parseProbe(line("/n.png", pngDesc(5000, 4000), pngHead(5000, 4000)))["/n.png"]; assert.deepStrictEqual([n.width, n.height], [5000, 4000])
+  assert.strictEqual(G.parseProbe(line("/n.png", pngDesc(1, 1), pngHead(40000, 30000)))["/n.png"], undefined)      // description lies, header says big
+  assert.strictEqual(G.parseProbe(line("/n.png", pngDesc(40000, 30000), pngHead(1, 1)))["/n.png"], undefined)
+  assert.strictEqual(G.parseProbe(line("/n.png", "PNG image data, 100 x 100", pngHead(100, 100)))["/n.png"], undefined)   // no trailing comma
+  assert.strictEqual(G.parseProbe(line("/n.png", "PNG image data, 8-bit/color RGB, 100 x 100,", pngHead(100, 100)))["/n.png"], undefined)
+  assert.strictEqual(G.parseProbe(line("/n.png", pngDesc(100, 100), "73 72 68 83 0 0 0 100 0 0 0 100"))["/n.png"], undefined)   // not IHDR
+  assert.strictEqual(G.parseProbe(line("/n.png", pngDesc(100, 100), ""))["/n.png"], undefined)
+  assert.strictEqual(G.parseProbe(line("/n.png", pngDesc(0, 0), pngHead(0, 0)))["/n.png"], undefined)
+  // lossy WebP: description and frame header must agree; "Scaling" never counts
+  const lossyHead = (w, h) => "86 80 56 32 20 0 0 0 144 1 0 157 1 42 " + [w % 256, Math.floor(w / 256), h % 256, Math.floor(h / 256)].join(" ") + " 0"
+  const lossyDesc = (w, h) => "RIFF (little-endian) data, WebP image, VP8 encoding, " + w + "x" + h + ", Scaling: [none]x[none], YUV color, decoders should clamp"
+  let lw = G.parseProbe(line("/l.webp", lossyDesc(640, 480), lossyHead(640, 480)))["/l.webp"]; assert.deepStrictEqual([lw.width, lw.height, G.cardPreviewable(lw.desc, lw.head)], [640, 480, true])
+  assert.strictEqual(G.parseProbe(line("/l.webp", lossyDesc(1, 1), lossyHead(16000, 16000)))["/l.webp"], undefined)
+  assert.strictEqual(G.parseProbe(line("/l.webp", "RIFF (little-endian) data, WebP image, VP8 encoding, Scaling: [none]x[none]", lossyHead(640, 480)))["/l.webp"], undefined)
+  assert.strictEqual(G.parseProbe(line("/l.webp", lossyDesc(640, 480), lossyHead(640, 480).replace("157 1 42", "157 1 43")))["/l.webp"], undefined)   // wrong start code
+  assert.strictEqual(G.parseProbe(line("/l.webp", lossyDesc(640, 480), "86 80 56 32 20 0 0 0 144 1 0 157 1 42"))["/l.webp"], undefined)        // short
+  // GIF: the logical screen from libmagic only; a plain NxM elsewhere is not enough
+  let gf = G.parseProbe(line("/g.gif", "GIF image data, version 89a, 800 x 600", ""))["/g.gif"]; assert.deepStrictEqual([gf.width, gf.height, G.cardPreviewable(gf.desc, gf.head)], [800, 600, false])
+  assert.strictEqual(G.parseProbe(line("/g.gif", "GIF image data, 800 x 600", ""))["/g.gif"], undefined)
+  // anything else: no size at all
+  for (const d of ["data", "SVG Scalable Vector Graphics image", "ASCII text, with 1x1 pixel", "TIFF image data, 100 x 100", ""]) assert.strictEqual(G.parseProbe(line("/o", d, ""))["/o"], undefined, d)
+  // too few fields (an older probe layout) is refused
+  assert.strictEqual(Object.keys(G.parseProbe(["/p.png", "1", "2", pngHead(10, 10), pngDesc(10, 10)].join("\t"))).length, 0)
   assert.strictEqual(G.previewPlaceholder(imgm("image/gif", " width=800 height=600 preview=none")), "No preview (GIF, 800 x 600)")
   assert.strictEqual(G.previewPlaceholder(imgm("image/webp", " preview=none")), "No preview (WebP)")
   assert.strictEqual(G.previewPlaceholder({ kind: "text" }), "")

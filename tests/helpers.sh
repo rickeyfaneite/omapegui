@@ -647,9 +647,10 @@ fi
 cat > "$PB/file" <<'S'
 #!/bin/bash
 f=${@: -1}; h=$(od -An -tx1 -N12 -- "$f" | tr -d ' \n')
+[[ -f $f.lm ]] && { cat "$f.lm"; exit; }      # a per-file libmagic wording for the cases that need one
 case $h in
   89504e47*) echo "PNG image data, 64 x 64, 8-bit/color RGBA, non-interlaced" ;;
-  ffd8ff*) echo "JPEG image data, JFIF standard 1.01, 64 x 64" ;;
+  ffd8ff*) echo "JPEG image data, JFIF standard 1.01, resolution (DPI), density 1x1, segment length 16, baseline, precision 8, 64x64, components 3" ;;
   47494638*) echo "GIF image data, version 89a, 64 x 64" ;;
   52494646????????57454250*)
     # real libmagic wording for WebP: lossless prints NO dimensions
@@ -676,32 +677,41 @@ mk_webp_lossless 16384 1 > "$PF/lossless-edge.webp"
 printf 'RIFF\x20\0\0\0WEBPVP8L\x10\0\0\0\x2f\xff\x3f' > "$PF/lossless-short.webp"
 { printf 'RIFF\x30\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0'; le24 63; le24 63; printf 'tinybody'; } > "$PF/vp8x-nodims.webp"
 ( cd "$SRC" && node -e 'process.stdout.write(require("./Grab.js").probeScript)' ) > "$T/probe.sh"
+# JPEGs with their own libmagic wording (real strings: density 1x1 comes first, the frame right before components)
+JF() { printf 'JPEG image data, JFIF standard 1.01, resolution (DPI), density %s, segment length 16, baseline, precision 8, %s, components 3\n' "$1" "$2"; }
+mk_jpeg 40000 30000 > "$PF/jpeg-big.jpg";  JF 1x1 40000x30000 > "$PF/jpeg-big.jpg.lm"
+mk_jpeg 40000 30000 > "$PF/jpeg-liar.jpg"; JF 1x1 1x1 > "$PF/jpeg-liar.jpg.lm"
+{ printf '\xff\xd8'; printf '\xff\xe1\0\x1dExif\0\0'; printf '\xff\xd8\xff\xc0\0\x11\x08\0\x10\0\x10\x03\x01\x22\0\x02\x11\x01\x03\x11\x01'; sof_seg c0 4000 6000; printf 'tinybody'; } > "$PF/jpeg-thumb.jpg"
+printf 'JPEG image data, Exif standard: [TIFF image data, little-endian, direntries=2, thumbnail 16x16], baseline, precision 8, 6000x4000, components 3\n' > "$PF/jpeg-thumb.jpg.lm"
+cp "$PF/jpeg-thumb.jpg" "$PF/jpeg-thumbconf.jpg"
+printf 'JPEG image data, Exif standard: [TIFF image data, little-endian, direntries=2], baseline, precision 8, 16x16, components 3\n' > "$PF/jpeg-thumbconf.jpg.lm"
+{ printf '\xff\xd8'; printf "$APP0"; printf 'tinybody'; } > "$PF/jpeg-nosof.jpg"; JF 72x72 800x600 > "$PF/jpeg-nosof.jpg.lm"
 ln -s "$PF/png.png" "$PF/link.png"
-out=$(cd "$PF" && PATH="$PB:$PATH" sh -c "$(cat "$T/probe.sh")" probe "$PF/png.png" "$PF/jpeg.jpg" "$PF/gif.gif" "$PF/gif-named.png" "$PF/lossy.webp" "$PF/lossless.webp" "$PF/vp8x-anim.webp" "$PF/vp8x-static.webp" "$PF/webp15.webp" "$PF/lossless-edge.webp" "$PF/lossless-short.webp" "$PF/vp8x-nodims.webp" "$PF/link.png" "$PF/missing.png")
+out=$(cd "$PF" && PATH="$PB:$PATH" sh -c "$(cat "$T/probe.sh")" probe "$PF/png.png" "$PF/jpeg.jpg" "$PF/jpeg-big.jpg" "$PF/jpeg-liar.jpg" "$PF/jpeg-thumb.jpg" "$PF/jpeg-thumbconf.jpg" "$PF/jpeg-nosof.jpg" "$PF/gif.gif" "$PF/gif-named.png" "$PF/lossy.webp" "$PF/lossless.webp" "$PF/vp8x-anim.webp" "$PF/vp8x-static.webp" "$PF/webp15.webp" "$PF/lossless-edge.webp" "$PF/lossless-short.webp" "$PF/vp8x-nodims.webp" "$PF/link.png" "$PF/missing.png")
 printf '%s' "$out" > "$T/probe.out"
 verdicts=$(cd "$SRC" && PF="$PF" node -e '
 const G = require("./Grab.js"), fs = require("fs")
 const m = G.parseProbe(fs.readFileSync(process.argv[1], "utf8"))
-const names = ["png.png","jpeg.jpg","gif.gif","gif-named.png","lossy.webp","lossless.webp","vp8x-anim.webp","vp8x-static.webp","webp15.webp","lossless-edge.webp","lossless-short.webp","vp8x-nodims.webp","link.png","missing.png"]
+const names = ["png.png","jpeg.jpg","jpeg-big.jpg","jpeg-liar.jpg","jpeg-thumb.jpg","jpeg-thumbconf.jpg","jpeg-nosof.jpg","gif.gif","gif-named.png","lossy.webp","lossless.webp","vp8x-anim.webp","vp8x-static.webp","webp15.webp","lossless-edge.webp","lossless-short.webp","vp8x-nodims.webp","link.png","missing.png"]
 for (const n of names) { const e = m[process.env.PF + "/" + n]; console.log(n + "=" + (!e ? "failed" : G.cardPreviewable(e.desc, e.head) ? "ok" : "none")) }
 ' "$T/probe.out" | tr '\n' ' ')
-want="png.png=ok jpeg.jpg=ok gif.gif=none gif-named.png=none lossy.webp=ok lossless.webp=ok vp8x-anim.webp=none vp8x-static.webp=ok webp15.webp=failed lossless-edge.webp=ok lossless-short.webp=failed vp8x-nodims.webp=ok link.png=failed missing.png=failed "
+want="png.png=ok jpeg.jpg=ok jpeg-big.jpg=ok jpeg-liar.jpg=failed jpeg-thumb.jpg=ok jpeg-thumbconf.jpg=failed jpeg-nosof.jpg=failed gif.gif=none gif-named.png=none lossy.webp=ok lossless.webp=ok vp8x-anim.webp=none vp8x-static.webp=ok webp15.webp=failed lossless-edge.webp=ok lossless-short.webp=failed vp8x-nodims.webp=ok link.png=failed missing.png=failed "
 [[ $verdicts == "$want" ]] && ok "the real probe + parser on real libmagic wording: PNG, JPEG, lossy, lossless (dimensions from the VP8L header) and static VP8X preview; GIF (also named .png) and animated VP8X do not; a 15-byte WebP, a truncated lossless, a symlink and a missing file fail closed" || { bad "probe verdicts"; echo "got:  $verdicts"; echo "want: $want"; cat -A "$T/probe.out" | head -12; }
 dims=$(cd "$SRC" && PF="$PF" node -e '
 const G = require("./Grab.js"), fs = require("fs")
 const m = G.parseProbe(fs.readFileSync(process.argv[1], "utf8"))
-for (const n of ["lossless.webp","lossless-edge.webp","vp8x-nodims.webp","lossy.webp"]) { const e = m[process.env.PF + "/" + n]; console.log(n + "=" + (e ? e.width + "x" + e.height : "none")) }
+for (const n of ["lossless.webp","lossless-edge.webp","vp8x-nodims.webp","lossy.webp","jpeg-big.jpg","jpeg-thumb.jpg","png.png"]) { const e = m[process.env.PF + "/" + n]; console.log(n + "=" + (e ? e.width + "x" + e.height : "none")) }
 ' "$T/probe.out" | tr '\n' ' ')
-[[ $dims == "lossless.webp=64x64 lossless-edge.webp=16384x1 vp8x-nodims.webp=64x64 lossy.webp=64x64 " ]] && ok "dimensions: lossless from the VP8L header (64x64 and the 14-bit edge 16384x1), VP8X without file's help from the canvas bytes, lossy from file" || { bad "probe dims"; echo "$dims"; }
+[[ $dims == "lossless.webp=64x64 lossless-edge.webp=16384x1 vp8x-nodims.webp=64x64 lossy.webp=64x64 jpeg-big.jpg=40000x30000 jpeg-thumb.jpg=6000x4000 png.png=64x64 " ]] && ok "dimensions: lossless from the VP8L header, VP8X from the canvas bytes, lossy and PNG confirmed by their headers, a JPEG is its frame (40000x30000, never density 1x1; 6000x4000 past an Exif thumbnail), checked against the file's own SOF" || { bad "probe dims"; echo "$dims"; }
 # every line has the five fields in the order the parser reads: path, size, mtime, head bytes, description
-awk -F'\t' 'NF >= 5 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9 ]*$/ { n++ } END { exit (n == 12 ? 0 : 1) }' "$T/probe.out" && ok "twelve probe lines carry path, size, mtime, head bytes and description in order" || { bad "probe field order"; cat -A "$T/probe.out" | head; }
+awk -F'\t' 'NF >= 6 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9 ]*$/ && $5 ~ /^([0-9]+x[0-9]+)?$/ { n++ } END { exit (n == 17 ? 0 : 1) }' "$T/probe.out" && ok "seventeen probe lines carry path, size, mtime, head bytes, JPEG frame and description in order" || { bad "probe field order"; cat -A "$T/probe.out" | head; }
 # without od the head field is empty: the line keeps its shape and a WebP then has no preview
 out2=$(cd "$PF" && PATH="$PB:$PATH" sh -c "$(cat "$T/probe.sh" | sed 's/od -An/odmissing -An/')" probe "$PF/lossless.webp" "$PF/png.png")
 verdicts2=$(cd "$SRC" && PF="$PF" node -e '
 const G = require("./Grab.js"); const m = G.parseProbe(process.argv[1])
 for (const n of ["lossless.webp","png.png"]) { const e = m[process.env.PF + "/" + n]; console.log(n + "=" + (!e ? "failed" : G.cardPreviewable(e.desc, e.head) ? "ok" : "none")) }
 ' "$out2" | tr '\n' ' ')
-[[ $verdicts2 == "lossless.webp=failed png.png=ok " ]] && ok "no od: a lossless WebP has no size and no preview (fail closed), a PNG still previews" || { bad "no-od probe"; echo "$verdicts2"; }
+[[ $verdicts2 == "lossless.webp=failed png.png=failed " ]] && ok "no od: without the head bytes no size can be validated, so WebP and PNG get no preview (fail closed)" || { bad "no-od probe"; echo "$verdicts2"; }
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"

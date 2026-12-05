@@ -388,30 +388,103 @@ function cardNoPreviewNote(desc, headBytes) {
   return "No preview"
 }
 
-// The probe the panel runs over the images it shows (one line each): path, size, mtime, the nineteen
-// head bytes (offsets 12-30), then what `file` says. Kept here so the tests can run the very same script.
+// The probe the panel runs over the images it shows (one line each): path, size, mtime, the head
+// bytes (offsets 12-30), the JPEG frame size read from the file's own markers (empty for anything else), then
+// what `file` says. Kept here so the tests can run the very same script.
+// The awk program walks the JPEG marker segments in the first 64 KiB (at most 1000 steps) to the first
+// start-of-frame and prints "WIDTHxHEIGHT"; it prints nothing for any other file or any doubt.
+var jpegFrameAwk = "{ for (i = 1; i <= NF; i++) b[n++] = $i } END { " +
+  "if (n < 4 || b[0] != 255 || b[1] != 216) exit; pos = 2; " +
+  "while (1) { if (++steps > 1000) exit; if (pos + 1 >= n) exit; if (b[pos] != 255) exit; m = b[pos + 1]; " +
+  "if (m == 255) { pos++; continue } " +
+  "if (m == 1 || (m >= 208 && m <= 216)) { pos += 2; continue } " +
+  "if (m == 217 || m == 218) exit; if (pos + 3 >= n) exit; len = b[pos + 2] * 256 + b[pos + 3]; if (len < 2) exit; " +
+  "if (m >= 192 && m <= 207 && m != 196 && m != 200 && m != 204) { if (pos + 8 >= n) exit; " +
+  "print (b[pos + 7] * 256 + b[pos + 8]) \"x\" (b[pos + 5] * 256 + b[pos + 6]); exit } " +
+  "pos += 2 + len } }"
 var probeScript = "t=$(printf '\\t'); for f in \"$@\"; do printf '%s\\t' \"$f\"; if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then " +
   "stat -c \"%s$t%Y$t\" -- \"$f\" 2>/dev/null | tr -d '\\n'; " +
   "od -An -tu1 -j12 -N19 -- \"$f\" 2>/dev/null | tr -s ' \\n' ' ' | sed 's/^ //; s/ $//'; printf '%s' \"$t\"; " +
+  "od -An -v -tu1 -N65536 -- \"$f\" 2>/dev/null | awk '" + jpegFrameAwk + "' 2>/dev/null | head -1 | tr -d '\\n'; printf '%s' \"$t\"; " +
   "file -b -- \"$f\" 2>/dev/null | head -1; else echo; fi; done"
 
-// The probe's output as { path: { bytes, mtime (ms), width, height, desc, head } }. A line that is
-// short, or whose description has no dimensions, is left out (the caller marks it "failed").
+// Text outside [...] (nested) and outside "..." pairs: libmagic puts embedded Exif/thumbnail data in
+// brackets and file comments in quotes, and neither may speak for the picture's size.
+function stripEmbedded(desc) {
+  var out = "", depth = 0
+  for (var i = 0; i < desc.length; i++) {
+    var c = desc.charAt(i)
+    if (c === "[") depth++
+    else if (c === "]") { if (depth > 0) depth-- }
+    else if (depth === 0) out += c
+  }
+  return out.replace(/"[^"]*"/g, "")
+}
+// The one frame size libmagic prints for a JPEG: its own comma-separated field "WxH" immediately followed by
+// the field "components N" (never density, never anything embedded). More than one candidate, a stray
+// size after it, or a thumbnail mention gives null (fail closed).
+function jpegFrameFromDesc(desc) {
+  var d = stripEmbedded(String(desc))
+  if (/thumbnail/i.test(d)) return null
+  var f = d.split(/,\s*/), hits = []
+  for (var i = 0; i + 1 < f.length; i++) {
+    var m = /^(\d+)\s*x\s*(\d+)$/.exec(f[i].trim())
+    if (m && /^components\s+\d+$/.test(f[i + 1].trim())) hits.push({ i: i, w: Number(m[1]), h: Number(m[2]) })
+  }
+  if (hits.length !== 1) return null
+  for (var j = hits[0].i + 2; j < f.length; j++) if (/\d+\s*x\s*\d+/.test(f[j])) return null
+  return { width: hits[0].w, height: hits[0].h }
+}
+// The validated size of an image, by format and from content, or null (no size, no preview):
+//   PNG: libmagic's "PNG image data, W x H," and the IHDR bytes (offsets 16-23) must agree.
+//   JPEG: libmagic's frame field and the SOF read from the file's own markers must agree.
+//   WebP: VP8L and VP8X from the header bytes; lossy "VP8 encoding, WxH," must agree with the frame header.
+//   GIF: libmagic's logical screen (GIFs are never decoded in the shell).
+// Anything else, or any disagreement, is null.
+function frameDims(desc, headBytes, sof) {
+  var d = String(desc === undefined || desc === null ? "" : desc).trim()
+  var k = cardKind(d), b = parseHeadBytes(headBytes), m
+  if (k === "png") {
+    m = /^PNG image data, (\d+) x (\d+),/.exec(d)
+    if (!m || b.length < 12 || String.fromCharCode(b[0], b[1], b[2], b[3]) !== "IHDR") return null
+    var w = b[4] * 16777216 + b[5] * 65536 + b[6] * 256 + b[7], h = b[8] * 16777216 + b[9] * 65536 + b[10] * 256 + b[11]
+    return (w === Number(m[1]) && h === Number(m[2]) && w > 0 && h > 0) ? { width: w, height: h } : null
+  }
+  if (k === "jpeg") {
+    var lm = jpegFrameFromDesc(d)
+    m = /^(\d+)x(\d+)$/.exec(String(sof === undefined || sof === null ? "" : sof).trim())
+    if (!lm || !m) return null
+    return (lm.width === Number(m[1]) && lm.height === Number(m[2]) && lm.width > 0 && lm.height > 0) ? lm : null
+  }
+  if (k === "gif") {
+    m = /^GIF image data, version [^,]+, (\d+) x (\d+)/.exec(d)
+    return m && Number(m[1]) > 0 && Number(m[2]) > 0 ? { width: Number(m[1]), height: Number(m[2]) } : null
+  }
+  if (k === "webp") {
+    if (b.length < 4) return null
+    var tag = String.fromCharCode(b[0], b[1], b[2], b[3])
+    if (tag === "VP8L" || tag === "VP8X") return webpDims(headBytes)
+    if (tag === "VP8 ") {
+      m = /VP8 encoding, (\d+)x(\d+),/.exec(d)
+      if (!m || b.length < 18 || b[11] !== 157 || b[12] !== 1 || b[13] !== 42) return null
+      var lw = (b[14] + b[15] * 256) & 16383, lh = (b[16] + b[17] * 256) & 16383
+      return (lw === Number(m[1]) && lh === Number(m[2]) && lw > 0 && lh > 0) ? { width: lw, height: lh } : null
+    }
+  }
+  return null
+}
+
+// The probe's output as { path: { bytes, mtime (ms), width, height, desc, head } }. A line that is short,
+// or whose size cannot be validated, is left out (the caller marks it "failed" and shows no preview).
 function parseProbe(text) {
   var out = {}
   var lines = String(text === undefined || text === null ? "" : text).split("\n")
   for (var i = 0; i < lines.length; i++) {
     var f = lines[i].split("\t")
-    if (f.length < 5) continue
-    var dims = f[4].match(/(\d+)\s*x\s*(\d+)/), w = 0, h = 0
-    if (dims) { w = Number(dims[1]); h = Number(dims[2]) }
-    else if (cardKind(f[4]) === "webp") {
-      // libmagic prints no size for lossless WebP: take it from the header bytes (fail closed if short)
-      var wd = webpDims(f[3])
-      if (wd) { w = wd.width; h = wd.height }
-    }
-    if (!w || !h) continue
-    out[f[0]] = { bytes: Number(f[1]) || 0, mtime: (Number(f[2]) || 0) * 1000, width: w, height: h, desc: f[4], head: f[3] }
+    if (f.length < 6) continue
+    var dims = frameDims(f[5], f[3], f[4])
+    if (!dims) continue
+    out[f[0]] = { bytes: Number(f[1]) || 0, mtime: (Number(f[2]) || 0) * 1000, width: dims.width, height: dims.height, desc: f[5], head: f[3] }
   }
   return out
 }
@@ -453,7 +526,7 @@ function describe(item) {
 if (typeof module !== "undefined") {
   module.exports = {
     isTerminal: isTerminal, terminalClasses: terminalClasses, defaultCtrlCClasses: defaultCtrlCClasses, parseActiveWindow: parseActiveWindow,
-    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, webpDims: webpDims, parseProbe: parseProbe, probeScript: probeScript, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
+    ctrlCAllowed: ctrlCAllowed, decide: decide, resultActions: resultActions, sourceLabel: sourceLabel, noneMessage: noneMessage, nextStep: nextStep, imageWithinBudget: imageWithinBudget, imagePreviewable: imagePreviewable, cardPreviewable: cardPreviewable, cardNoPreviewNote: cardNoPreviewNote, webpMotion: webpMotion, webpDims: webpDims, frameDims: frameDims, jpegFrameFromDesc: jpegFrameFromDesc, parseProbe: parseProbe, probeScript: probeScript, previewPlaceholder: previewPlaceholder, imageInfo: imageInfo,
     previewLines: previewLines, ownedImageNames: ownedImageNames, makeQueue: makeQueue, makeProcessGate: makeProcessGate, grabOutcome: grabOutcome, sweepAgain: sweepAgain, sweepPlan: sweepPlan, deletableImages: deletableImages, imageNamePattern: imageNamePattern, parseGrab: parseGrab, pickerItems: pickerItems, describe: describe
   }
 }
