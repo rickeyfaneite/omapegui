@@ -2,6 +2,7 @@
 # clipboard-images folder or the plugin's own images folder, with the source opened exactly once.
 #
 #   imgio.py save <source path> <file name>      copy it into the plugin's images folder
+#   imgio.py preview <stock source path>         copy it into the private preview cache, print the copy's path
 #   imgio.py put [--copy-only] <mime> <source>   put it on the clipboard (and send Shift+Insert)
 #
 # Nothing is looked up twice. The folders are opened from $HOME/.local/state one level at a time with
@@ -12,7 +13,7 @@
 # temporary file (O_EXCL, 0600) next to the destination, relative to the opened images folder, and renames
 # it over the destination only when complete; over the limit or on any error the partial file is removed.
 # Exit status 1 for any refusal.
-import os, stat, subprocess, sys, time
+import hashlib, os, stat, subprocess, sys, time
 
 CAP = 8 * 1024 * 1024
 NAME_RE = None
@@ -109,6 +110,18 @@ def read_chunks(fd, cap, handle):
         handle(b)
 
 
+def write_all(fd, data):
+    """Write every byte or raise: a short write is carried on, a write that makes no progress is an error,
+    so a truncated file is never taken for a complete one."""
+    view = memoryview(data)
+    off = 0
+    while off < len(view):
+        n = os.write(fd, view[off:])
+        if n is None or n <= 0:
+            raise OSError("short write")
+        off += n
+
+
 def first_bytes(fd):
     """Up to 16 bytes from the start, read from the descriptor (more is read later by the same fd)."""
     head = b""
@@ -149,8 +162,8 @@ def do_save(src, name):
         die()
     ok = False
     try:
-        os.write(tfd, head)
-        n = read_chunks(sfd, CAP - len(head), lambda b: os.write(tfd, b))
+        write_all(tfd, head)
+        n = read_chunks(sfd, CAP - len(head), lambda b: write_all(tfd, b))
         if n is not None:
             os.fsync(tfd)
             os.close(tfd)
@@ -168,6 +181,127 @@ def do_save(src, name):
             except OSError:
                 pass
     die(0 if ok else 1)
+
+
+PREVIEW_KEEP = 64
+PREVIEW_EXT = {"png": "png", "jpg": "jpg", "jpeg": "jpg", "webp": "webp"}
+
+
+def do_preview(src):
+    """Copy a stock history image into the plugin's private preview cache and print the copy's path.
+    Only PNG, JPEG and WebP are copied (a GIF never is). The bytes come from the one descriptor the source was
+    opened with, signature-checked and limited by the bytes actually read; the copy is named by its content
+    hash, written 0600 in a 0700 folder, and old entries beyond PREVIEW_KEEP are removed."""
+    home = os.environ.get("HOME", "")
+    prefix = os.path.join(home, ".local", "state", "omarchy", "clipboard-images") + "/"
+    if not src.startswith(prefix):
+        die()
+    ext = PREVIEW_EXT.get(src.rsplit(".", 1)[-1].lower()) if "." in src else None
+    if ext is None:
+        die()
+    sfd = open_source(src)
+    try:
+        head = first_bytes(sfd)
+    except OSError:
+        die()
+    if not signature_ok(ext, head):
+        die()
+    parts = [head]
+    if read_chunks(sfd, CAP - len(head), parts.append) is None:
+        die()
+    data = b"".join(parts)
+    base = open_dirs("omarchy", "omapegui")
+    try:
+        os.mkdir("preview-cache", 0o700, dir_fd=base)
+    except FileExistsError:
+        pass
+    except OSError:
+        die()
+    try:
+        cfd = os.open("preview-cache", O_DIR, dir_fd=base)
+    except OSError:
+        die()
+    finally:
+        os.close(base)
+    st = os.fstat(cfd)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        die()
+    try:
+        os.fchmod(cfd, 0o700)
+    except OSError:
+        die()
+    name = hashlib.sha256(data).hexdigest()[:40] + "." + ext
+    have = False
+    try:
+        cur = os.stat(name, dir_fd=cfd, follow_symlinks=False)
+        have = stat.S_ISREG(cur.st_mode) and cur.st_size == len(data)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        die()
+    if not have:
+        tmp = ".pv." + os.urandom(8).hex()
+        try:
+            tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=cfd)
+        except OSError:
+            die()
+        ok = False
+        try:
+            write_all(tfd, data)
+            os.fsync(tfd)
+            os.close(tfd)
+            tfd = -1
+            os.rename(tmp, name, src_dir_fd=cfd, dst_dir_fd=cfd)
+            ok = True
+        except OSError:
+            ok = False
+        finally:
+            if tfd >= 0:
+                os.close(tfd)
+            if not ok:
+                try:
+                    os.unlink(tmp, dir_fd=cfd)
+                except OSError:
+                    pass
+        if not ok:
+            die()
+    else:
+        try:
+            os.utime(name, None, dir_fd=cfd, follow_symlinks=False)
+        except (OSError, NotImplementedError):
+            pass
+    prune_previews(cfd, name)
+    sys.stdout.write(os.path.join(home, ".local", "state", "omarchy", "omapegui", "preview-cache", name))
+    sys.stdout.flush()
+    die(0)
+
+
+def prune_previews(cfd, keep_name):
+    """Keep the newest PREVIEW_KEEP copies (and the one just made); remove the rest and any stray temp file."""
+    try:
+        items = []
+        for e in os.scandir(cfd):
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            items.append((st.st_mtime, e.name, stat.S_ISREG(st.st_mode)))
+        items.sort(reverse=True)
+        kept = 0
+        for mtime, nm, isreg in items:
+            stray = nm.startswith(".pv.") and time.time() - mtime > 120
+            if nm == keep_name:
+                kept += 1
+                continue
+            if stray or not isreg or kept >= PREVIEW_KEEP:
+                try:
+                    os.unlink(nm, dir_fd=cfd)
+                except OSError:
+                    pass
+            else:
+                kept += 1
+    except OSError:
+        pass
 
 
 def do_put(copy_only, mime, src):
@@ -207,6 +341,8 @@ def main(argv):
     os.umask(0o077)
     if len(argv) >= 4 and argv[1] == "save":
         do_save(argv[2], argv[3])
+    elif len(argv) >= 3 and argv[1] == "preview":
+        do_preview(argv[2])
     elif len(argv) >= 2 and argv[1] == "put":
         a = argv[2:]
         copy_only = bool(a) and a[0] == "--copy-only"

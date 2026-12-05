@@ -31,6 +31,7 @@ out = sys.stdout.buffer
 
 
 def finish(state, sig="", data=b""):
+    signal.alarm(0)
     out.write(("OMAPEGUI-READ %s%s\n" % (state, (" " + sig) if sig else "")).encode() + data)
     out.flush()
     os._exit(0)

@@ -830,6 +830,89 @@ printf '\xff\xd8\xffjpegdata' > "$STK/$N2.png"; chk "img-save: JPEG bytes saved 
 printf 'RIFF\x04\0\0\0WEBPdata' > "$STK/$N2.png"; chk "img-save: WebP bytes saved as .webp" 0 "$P/img-save.sh" "$STK/$N2.png" "$N2.webp"
 rm -f "$STK/$N2.png" "$IMG/$N2.jpg" "$IMG/$N2.webp"
 [[ -z $(ls -A "$IMG" | grep '^\.save') ]] && ok "no temporary save file is left behind by any of the above" || bad "temp save file left"
+echo "---- img-preview.sh: the card decodes a private, bounded copy"
+PVC="$HOME/.local/state/omarchy/omapegui/preview-cache"
+P1=$(printf '1%.0s' $(seq 1 64)); P2=$(printf '2%.0s' $(seq 1 64)); P3=$(printf '3%.0s' $(seq 1 64))
+mkpng 100 "$STK/$P1.png"
+out=$("$P/img-preview.sh" "$STK/$P1.png"); rc=$?
+[[ $rc == 0 && $out == "$PVC/"* && -f $out ]] && cmp -s "$out" "$STK/$P1.png" && ok "a stock image is copied byte for byte into the private cache and the copy's path is printed" || bad "preview copy rc=$rc out=$out"
+if stat -f %Lp "$PVC" >/dev/null 2>&1; then dm=$(stat -f %Lp "$PVC"); fm=$(stat -f %Lp "$out"); else dm=$(stat -c %a "$PVC"); fm=$(stat -c %a "$out"); fi
+[[ $dm == 700 && $fm == 600 ]] && ok "the cache folder is 0700 and the copy 0600" || bad "modes $dm $fm"
+out2=$("$P/img-preview.sh" "$STK/$P1.png"); [[ $out2 == "$out" && $(ls "$PVC" | wc -l | tr -d ' ') == 1 ]] && ok "the same bytes reuse the same copy (named by content)" || bad "no reuse"
+# a FIFO swapped in for the source: refused at once, no copy
+mkfifo "$STK/$P2.png"; st=$(date +%s); within 5 "$P/img-preview.sh" "$STK/$P2.png" >/dev/null; rc=$?; el=$(( $(date +%s) - st ))
+[[ $rc == 1 && $el -le 1 && $(ls "$PVC" | wc -l | tr -d ' ') == 1 ]] && ok "preview: a FIFO source returns at once and copies nothing" || bad "preview FIFO rc=$rc el=$el"
+rm -f "$STK/$P2.png"
+ln -s "$T/o.png" "$STK/$P2.png"; chk "preview: a symlink source is refused" 1 "$P/img-preview.sh" "$STK/$P2.png"; rm -f "$STK/$P2.png"
+mkdir "$STK/$P2.png"; chk "preview: a directory source is refused" 1 "$P/img-preview.sh" "$STK/$P2.png"; rmdir "$STK/$P2.png"
+chk "preview: a missing source is refused" 1 "$P/img-preview.sh" "$STK/$P3.png"
+chk "preview: a source outside the stock folder is refused" 1 "$P/img-preview.sh" "$T/o.png"
+chk "preview: a saved clip (own folder) is not copied" 1 "$P/img-preview.sh" "$HOME/.local/state/omarchy/omapegui/images/$P1.png"
+# at the cap and one over
+mkpng "$need" "$STK/$P2.png"; out=$("$P/img-preview.sh" "$STK/$P2.png"); [[ $? == 0 && $(wc -c < "$out" | tr -d ' ') == $CAPB ]] && ok "preview: exactly 8 MiB is copied whole" || bad "preview cap"
+mkpng "$(( need + 1 ))" "$STK/$P3.png"; chk "preview: one byte over 8 MiB is refused" 1 "$P/img-preview.sh" "$STK/$P3.png"
+[[ -z $(ls -A "$PVC" | grep '^\.pv') ]] && ok "preview: no temporary file is left behind" || bad "pv temp left"
+# a GIF is never copied, whatever its name says; bytes that are not the named type are refused
+printf 'GIF89a-xxxx' > "$STK/$P3.gif"; chk "preview: a .gif is never copied" 1 "$P/img-preview.sh" "$STK/$P3.gif"
+printf 'GIF89a-xxxx' > "$STK/$P3.png"; chk "preview: GIF bytes under a .png name are refused" 1 "$P/img-preview.sh" "$STK/$P3.png"
+before=$(ls "$PVC" | wc -l | tr -d ' ')
+rm -f "$STK/$P3.png" "$STK/$P3.gif" "$STK/$P2.png"
+# the cache is pruned: 70 different images leave at most 64 copies
+for i in $(seq 1 70); do { cat "$T/png.bin"; printf '%s' "$i"; } > "$STK/pv$i.png"; "$P/img-preview.sh" "$STK/pv$i.png" >/dev/null; done
+n=$(ls "$PVC" | wc -l | tr -d ' '); [[ $n -le 64 ]] && ok "preview cache keeps at most 64 copies ($n)" || bad "cache not pruned ($n)"
+rm -f "$STK"/pv*.png
+# the source is opened once: replacing the path afterwards cannot change what is read from the descriptor
+python3 -B - "$SRC" "$STK" "$T" <<'PY' && ok "imgio: bytes come from the descriptor opened first, not from the path as it is later" || bad "swapped path"
+import os, sys
+sys.path.insert(0, sys.argv[1]); import imgio
+stk, t = sys.argv[2], sys.argv[3]
+p = os.path.join(stk, "sw" + "a" * 40 + ".png")
+open(p, "wb").write(b"\x89PNG\r\n\x1a\nORIGINAL")
+fd = imgio.open_source(p)
+os.rename(p, p + ".old"); open(p, "wb").write(b"\x89PNG\r\n\x1a\nREPLACED-WITH-MORE-BYTES")
+data = os.read(fd, 100)
+assert data.endswith(b"ORIGINAL"), data
+os.unlink(p); os.unlink(p + ".old")
+PY
+# a short write is carried on; a write that makes no progress raises and nothing truncated is renamed
+python3 -B - "$SRC" "$STK" <<'PY' && ok "imgio.write_all writes every byte through short writes, raises on no progress, and a failed save leaves nothing" || bad "write_all"
+import os, sys
+sys.path.insert(0, sys.argv[1]); import imgio
+real = os.write
+r, w = os.pipe()
+data = bytes(range(256)) * 40
+os.write = lambda fd, b: real(fd, bytes(b)[:7])
+got = []
+def drain():
+    import threading
+    def run():
+        while True:
+            b = os.read(r, 65536)
+            if not b: break
+            got.append(b)
+    th = threading.Thread(target=run); th.start(); return th
+th = drain(); imgio.write_all(w, data); os.close(w); th.join()
+assert b"".join(got) == data
+os.write = lambda fd, b: 0
+try:
+    imgio.write_all(1, b"abc"); raise SystemExit("no error on a zero write")
+except OSError: pass
+# a save whose writes make no progress fails and leaves no destination and no temp file
+stk = sys.argv[2]
+src = os.path.join(stk, "w" + "b" * 40 + ".png")
+open(src, "wb").write(b"\x89PNG\r\n\x1a\nbody")
+name = "d" * 40 + ".png"
+imgdir = os.path.join(os.environ["HOME"], ".local", "state", "omarchy", "omapegui", "images")
+os.write = lambda fd, b: 0
+try:
+    imgio.do_save(src, name); raise SystemExit("save did not fail")
+except SystemExit as e:
+    assert e.code == 1, e.code
+os.write = real
+assert not os.path.exists(os.path.join(imgdir, name)), "a truncated image was renamed into place"
+assert not [n for n in os.listdir(imgdir) if n.startswith(".save")], os.listdir(imgdir)
+os.unlink(src)
+PY
 rm -f "$W/slow" "$W/block"
 echo; [[ $FAILED == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"
 rm -rf "$T"

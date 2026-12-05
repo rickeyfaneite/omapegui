@@ -928,3 +928,30 @@ test("a grab result is dropped, and its image cleaned up, if the main panel open
 })
 
 Promise.all(pending).then(() => console.log(passed + " passed" + (process.exitCode ? ", some FAILED" : "")))
+
+test("the history poll also runs while the panel is closed, and cards decode private copies only", () => {
+  const main = fs.readFileSync(path.join(root, "OmaPegui.qml"), "utf8")
+  const timer = main.slice(main.indexOf("function reloadHistory"), main.indexOf("function reloadTimes"))
+  assert.ok(/interval:\s*2000[\s\S]*running:\s*root\.stateReady\s*\n/.test(timer), "the history timer runs whenever the state is ready (open or closed)")
+  assert.ok(!/running:[^\n]*opened/.test(timer), "the history timer does not depend on the panel being open")
+  assert.ok(/root\.historySig/.test(timer), "an unchanged file is skipped by its signature")
+  // a card never gets a stock path: only the re-probed private copy
+  const fn = main.slice(main.indexOf("function previewUrlFor"), main.indexOf("function previewNoteFor"))
+  assert.ok(/isStockImagePath\(row\.previewPath\)[\s\S]*?previewCopies[\s\S]*?state === "ok"\) \? copy\.url : ""/.test(fn), "stock images resolve to the copy or nothing")
+  assert.ok(fn.indexOf("return row.previewImage") > fn.indexOf("isStockImagePath"), "the original URL is returned only after the stock branch")
+  const sc = main.slice(main.indexOf("function startCopy"), main.indexOf("// ---------------------------------------------------------------- card text"))
+  assert.ok(/imgPreviewScript/.test(sc) && /probeScript/.test(sc) && /metaPreviewable\(meta\)/.test(sc), "the copy is made by img-preview.sh and probed again before it is used")
+  assert.ok(/state: "failed"/.test(sc), "any failure leaves no preview")
+  const ap = main.slice(main.indexOf("function applyProbe"), main.indexOf("function metaPreviewable"))
+  assert.ok(/isStockImagePath\(m\)[\s\S]*metaPreviewable/.test(ap), "only images that pass the probe are queued for a copy")
+})
+
+test("python caches are ignored and not tracked; the helpers write all bytes and clear the alarm", () => {
+  const gi = fs.readFileSync(path.join(root, ".gitignore"), "utf8")
+  assert.ok(/^__pycache__\/$/m.test(gi) && /^\*\.pyc$/m.test(gi), ".gitignore lists __pycache__/ and *.pyc")
+  for (const f of ["img-save.sh", "img-put.sh", "img-preview.sh"]) assert.ok(/python3 -B /.test(fs.readFileSync(path.join(root, f), "utf8")), f + " runs python without writing bytecode")
+  const io = fs.readFileSync(path.join(root, "imgio.py"), "utf8")
+  assert.ok(/def write_all/.test(io) && !/lambda b: os\.write/.test(io) && !/\n\s+os\.write\(tfd, head\)/.test(io), "writes go through write_all")
+  const rs = fs.readFileSync(path.join(root, "readstate.sh"), "utf8")
+  assert.ok(/def finish\(state[^\n]*\n\s+signal\.alarm\(0\)/.test(rs), "finish cancels the alarm first")
+})

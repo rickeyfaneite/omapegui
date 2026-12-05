@@ -38,6 +38,8 @@ Item {
   readonly property string grabScript: root.pluginDir + "/grab.sh"
   readonly property string setupScript: root.pluginDir + "/setup.sh"
   readonly property string readScript: root.pluginDir + "/readstate.sh"
+  readonly property string imgPreviewScript: root.pluginDir + "/img-preview.sh"
+  readonly property string previewCacheDir: root.stateDir + "/preview-cache"
   readonly property string stockImagesDir: root.home + "/.local/state/omarchy/clipboard-images"
   readonly property string historyPath: root.home + "/.local/state/omarchy/clipboard-history.json"
   readonly property string stateDir: root.home + "/.local/state/omarchy/omapegui"
@@ -231,6 +233,7 @@ Item {
     root.opened = true
     // The rebuild above ran before the panel counted as open, so start the probes now.
     root.startProbe()
+    root.startCopy()
     list.contentX = -list.leftMargin
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -239,6 +242,7 @@ Item {
     closeTimer.stop()
     root.lastTab = root.tab
     root.probeQueue = []
+    root.copyQueue = []
     root.modal = ""
     root.opened = false
   }
@@ -664,15 +668,31 @@ Item {
     root.pendingSelect = -1
 
     if (wanted.length > 0) root.probeImages(wanted)
+    // Images whose probe is already known but whose private copy is missing (a failed copy is forgotten on open).
+    var again = []
+    for (var sp in seenPaths) {
+      if (root.isStockImagePath(sp) && !root.previewCopies[sp] && root.metaPreviewable(root.imageMeta[sp]) && root.copyQueue.indexOf(sp) < 0) again.push(sp)
+    }
+    if (again.length > 0) { root.copyQueue = root.copyQueue.concat(again); root.startCopy() }
   }
 
   // ---------------------------------------------------------------- images
   property var probeQueue: []
   property bool probeRunning: false
   property var shownPaths: ({})
+  // Omarchy's own history images are never handed to the image loader. Each one that passes the probe is
+  // first copied (one open, bounded, signature-checked: img-preview.sh) into the plugin's private preview
+  // cache, and that copy is probed again; the card decodes the copy only. stock path -> { state, url }.
+  property var previewCopies: ({})
+  property var copyQueue: []
+  property bool copyRunning: false
 
   // Metadata only for images being shown; anything else is dropped.
   function evictMeta(keep) {
+    var cp = {}
+    var cpDrop = false
+    for (var q in root.previewCopies) { if (keep[q]) cp[q] = root.previewCopies[q]; else cpDrop = true }
+    if (cpDrop) root.previewCopies = cp
     var drop = false
     for (var k in root.imageMeta) if (!keep[k]) { drop = true; break }
     if (!drop) return
@@ -682,6 +702,11 @@ Item {
   }
 
   function invalidateMeta(path) {
+    if (root.previewCopies[path]) {
+      var cp = {}
+      for (var q in root.previewCopies) if (q !== path) cp[q] = root.previewCopies[q]
+      root.previewCopies = cp
+    }
     if (!root.imageMeta[path]) return
     var next = {}
     for (var p in root.imageMeta) if (p !== path) next[p] = root.imageMeta[p]
@@ -698,6 +723,13 @@ Item {
       else next[p] = root.imageMeta[p]
     }
     if (changed) root.imageMeta = next
+    var cp = {}
+    var cpChanged = false
+    for (var q in root.previewCopies) {
+      if (root.previewCopies[q].state !== "ok") cpChanged = true
+      else cp[q] = root.previewCopies[q]
+    }
+    if (cpChanged) root.previewCopies = cp
   }
 
   function probeImages(paths) {
@@ -734,6 +766,52 @@ Item {
       if (root.shownPaths[batch[j]] && !next[batch[j]]) next[batch[j]] = { failed: true, bytes: 0, mtime: 0, width: 0, height: 0 }
     }
     root.imageMeta = next
+    for (var m in parsed) {
+      if (root.shownPaths[m] && root.isStockImagePath(m) && !root.previewCopies[m] && root.metaPreviewable(parsed[m]) && root.copyQueue.indexOf(m) < 0)
+        root.copyQueue = root.copyQueue.concat([m])
+    }
+    root.startCopy()
+  }
+
+  // The probe's answer is an image the card would decode (sane size, PNG, JPEG or static WebP by content).
+  function metaPreviewable(meta) {
+    if (!meta || meta.failed || !meta.width || !meta.height) return false
+    if (meta.bytes > root.previewMaxBytes || !Grab.sizeWithinBudget(meta.width, meta.height)) return false
+    return Grab.cardPreviewable(meta.desc, meta.head)
+  }
+
+  function setCopy(stockPath, value) {
+    var next = {}
+    for (var k in root.previewCopies) next[k] = root.previewCopies[k]
+    if (root.shownPaths[stockPath]) next[stockPath] = value
+    root.previewCopies = next
+  }
+
+  // One copy at a time: copy, then probe the COPY (the budget is decided on the bytes the card will decode).
+  // Any failure leaves the card without a preview.
+  function startCopy() {
+    if (root.copyRunning || !root.opened || root.copyQueue.length === 0) return
+    var stockPath = root.copyQueue[0]
+    root.copyQueue = root.copyQueue.slice(1)
+    if (!root.shownPaths[stockPath]) { root.startCopy(); return }
+    root.copyRunning = true
+    var done = function(value) {
+      root.copyRunning = false
+      root.setCopy(stockPath, value)
+      root.startCopy()
+    }
+    root.runCapture([root.imgPreviewScript, stockPath], 8000, function(ok, text) {
+      var copy = String(text || "").trim()
+      if (!ok || copy.indexOf(root.previewCacheDir + "/") !== 0 || copy.indexOf("..") >= 0 || /[\u0000-\u001f\u007f]/.test(copy)) {
+        done({ state: "failed", url: "" })
+        return
+      }
+      root.runCapture(["sh", "-c", Grab.probeScript, "probe", copy], 8000, function(ok2, text2) {
+        var meta = ok2 ? Grab.parseProbe(text2)[copy] : null
+        if (root.metaPreviewable(meta)) done({ state: "ok", url: Util.fileUrl(copy) })
+        else done({ state: "failed", url: "" })
+      })
+    })
   }
 
   // ---------------------------------------------------------------- card text
@@ -753,6 +831,11 @@ Item {
   // until then, or for a larger one, the card shows a plain placeholder.
   function previewUrlFor(row) {
     if (!row.previewImage) return ""
+    // Omarchy's own images: only the private, re-probed copy is ever decoded.
+    if (root.isStockImagePath(row.previewPath)) {
+      var copy = root.previewCopies[row.previewPath]
+      return (copy && copy.state === "ok") ? copy.url : ""
+    }
     var meta = root.imageMeta[row.previewPath]
     if (!meta || meta.failed || !meta.width || !meta.height) return ""
     if (meta.bytes > root.previewMaxBytes || !Grab.sizeWithinBudget(meta.width, meta.height)) return ""
@@ -770,6 +853,10 @@ Item {
     if (meta.bytes > root.previewMaxBytes || !Grab.sizeWithinBudget(meta.width, meta.height))
       return "Too large to preview\n" + meta.width + " \u00d7 " + meta.height
     if (!Grab.cardPreviewable(meta.desc, meta.head)) return Grab.cardNoPreviewNote(meta.desc, meta.head)
+    if (root.isStockImagePath(row.previewPath)) {
+      var copy = root.previewCopies[row.previewPath]
+      if (copy && copy.state === "failed") return "No preview"
+    }
     return ""
   }
 
@@ -1684,8 +1771,8 @@ Item {
 
   // The stock history is Omarchy's file: read-only for OmaPegui, one bounded read at a time. A missing
   // file means an empty history (the stock plugin may not be enabled); too large or unreadable keeps the
-  // previous snapshot. While the panel is open (and until the first good read) a timer asks again, and an
-  // unchanged file costs no read at all.
+  // previous snapshot. A timer asks again every 2 s, open or closed (so every new item is seen and stamped
+  // as it arrives), and an unchanged file (same size, mtime and inode) costs no read at all.
   property string historySig: ""
   property bool historyLoaded: false
   property bool historyBusy: false
@@ -1718,7 +1805,7 @@ Item {
   Timer {
     interval: 2000
     repeat: true
-    running: root.stateReady && (root.opened || !root.historyLoaded)
+    running: root.stateReady
     onTriggered: root.reloadHistory()
   }
 

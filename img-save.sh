@@ -8,4 +8,4 @@ umask 077
 [[ -n ${HOME:-} ]] || exit 1
 command -v python3 >/dev/null 2>&1 || exit 1
 dir=$(cd "$(dirname "$0")" && pwd) || exit 1
-exec python3 "$dir/imgio.py" save "$@"
+exec python3 -B "$dir/imgio.py" save "$@"
