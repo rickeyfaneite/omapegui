@@ -1001,3 +1001,27 @@ test("the probe runs every od and file under timeout", () => {
   assert.ok(/timeout 3 file -b/.test(ps))
   assert.ok(!/(^|[^3] )od -An/.test(ps), "no bare od")
 })
+
+test("copy to category is decided by the fresh read each time, never by an earlier failed one", () => {
+  const main = fs.readFileSync(path.join(root, "OmaPegui.qml"), "utf8")
+  const sg = main.slice(main.indexOf("function startGrab"), main.indexOf("function runGrabRead"))
+  assert.ok(!/catsWritable/.test(sg.replace(/\/\/.*$/gm, "").replace(/root\.reloadCats[\s\S]*?\n    \}\)/, "")), "neither startGrab nor runGrab consults an earlier catsWritable")
+  assert.ok(/stateOK/.test(sg), "the state folder check stays")
+  // a failed read, then a good one: the second goes through
+  assert.strictEqual(G.freshReadGate("unreadable").go, false)
+  assert.strictEqual(G.freshReadGate("ok").go, true)
+})
+
+test("copy check script: one process lists existing regular copies and touches them together", () => {
+  const cp = require("child_process"), os = require("os")
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "cc-"))
+  const a = path.join(d, "a.png"), b = path.join(d, "b.png"), lnk = path.join(d, "l.png"), gone = path.join(d, "gone.png")
+  fs.writeFileSync(a, "x"); fs.writeFileSync(b, "y"); fs.symlinkSync(a, lnk)
+  const old = new Date(2020, 0, 1); fs.utimesSync(a, old, old); fs.utimesSync(b, old, old)
+  const out = cp.execFileSync("sh", ["-c", G.copyCheckScript, "check", a, gone, lnk, b], { encoding: "utf8" })
+  assert.deepStrictEqual(out.split("\n").filter(Boolean), [a, b])
+  assert.ok(Date.now() - fs.statSync(a).mtimeMs < 60000 && Date.now() - fs.statSync(b).mtimeMs < 60000, "present copies are touched")
+  assert.ok(!fs.existsSync(gone), "touch -c never creates a missing one")
+  assert.strictEqual((G.copyCheckScript.match(/touch/g) || []).length, 1, "a single touch call")
+  fs.rmSync(d, { recursive: true })
+})

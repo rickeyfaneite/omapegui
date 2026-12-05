@@ -413,7 +413,7 @@ var probeScript = "t=$(printf '\\t'); for f in \"$@\"; do printf '%s\\t' \"$f\";
 
 // The private preview copies a card is about to show: each one that is still a regular file is touched (so the
 // cache's age rule keeps it) and printed. A copy that is missing is asked for again, once (copyRetry).
-var copyCheckScript = "for f in \"$@\"; do if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then touch -- \"$f\" 2>/dev/null; printf '%s\\n' \"$f\"; fi; done"
+var copyCheckScript = "n=$#; i=0; while [ $i -lt $n ]; do f=$1; shift; if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then set -- \"$@\" \"$f\"; printf '%s\\n' \"$f\"; fi; i=$((i+1)); done; if [ $# -gt 0 ]; then touch -c -- \"$@\" 2>/dev/null; fi; true"
 
 // A copy that is gone (or failed to load) is requested again once, never in a loop: tries so far -> what to do.
 function copyRetry(tries) {

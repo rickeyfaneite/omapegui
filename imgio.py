@@ -185,7 +185,8 @@ def do_save(src, name):
 
 PREVIEW_MAX_AGE = 24 * 3600
 PREVIEW_MAX_FILES = 1000
-PREVIEW_MAX_BYTES = 256 * 1024 * 1024
+PREVIEW_MAX_BYTES = 1024 * 1024 * 1024
+PREVIEW_RECENT = 3600   # a copy touched within the last hour is never removed by the ceilings
 PREVIEW_EXT = {"png": "png", "jpg": "jpg", "jpeg": "jpg", "webp": "webp"}
 
 
@@ -279,10 +280,11 @@ def do_preview(src):
 
 
 def prune_previews(cfd, keep_name, now=None, max_age=PREVIEW_MAX_AGE, max_files=PREVIEW_MAX_FILES,
-                   max_bytes=PREVIEW_MAX_BYTES):
+                   max_bytes=PREVIEW_MAX_BYTES, recent=PREVIEW_RECENT):
     """Remove copies not used for max_age seconds (a copy that is shown again is touched, so the panel keeps
     what it still shows), any stray temp file, and anything that is not a regular file. Then, if the folder is
-    still over max_files or max_bytes, remove the oldest first. The copy just made is never removed."""
+    still over max_files or max_bytes, remove the oldest first. The copy just made, and any copy touched within `recent` seconds (this
+    session's), are never removed by the ceilings."""
     now = time.time() if now is None else now
     try:
         items = []
@@ -310,7 +312,7 @@ def prune_previews(cfd, keep_name, now=None, max_age=PREVIEW_MAX_AGE, max_files=
         for mtime, nm, size in items:
             if count <= max_files and total <= max_bytes:
                 break
-            if nm == keep_name:
+            if nm == keep_name or now - mtime < recent:
                 continue
             try:
                 os.unlink(nm, dir_fd=cfd)

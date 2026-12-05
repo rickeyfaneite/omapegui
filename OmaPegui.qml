@@ -302,7 +302,7 @@ Item {
   // inspected when the job starts.
   function startGrab() {
     if (root.pickOpen || root.opened || root.jobs.hasKind("grab")) return "busy"
-    if (!root.catsWritable) {
+    if (!root.stateOK) {
       root.openPicker(null, "Saved clips are read-only")
       return "blocked"
     }
@@ -312,7 +312,7 @@ Item {
 
   function runGrab(done) {
     if (root.pickOpen || root.opened) { done(); return }
-    if (!root.catsWritable) { root.openPicker(null, "Saved clips are read-only"); done(); return }
+    if (!root.stateOK) { root.openPicker(null, "Saved clips are read-only"); done(); return }
     // The save is built from the categories as they are on disk now, not from the last time the panel opened
     // (a hand edit would be lost). Writes are off until that read answers; a failed read refuses the save.
     root.reloadCats(function(state) {

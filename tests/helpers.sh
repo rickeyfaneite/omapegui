@@ -877,7 +877,7 @@ now = time.time()
 def mk(name, size, age):
     p = os.path.join(d, name); open(p, "wb").write(b"x" * size); os.utime(p, (now - age, now - age))
 def names(): return sorted(os.listdir(d))
-mk("old", 10, 90000); mk("a", 10, 300); mk("b", 10, 200); mk("c", 10, 100); mk("new", 10, 0)
+mk("old", 10, 90000); mk("a", 10, 30000); mk("b", 10, 20000); mk("c", 10, 10000); mk("new", 10, 0)
 mk(".pv.stray", 1, 500); mk(".pv.fresh", 1, 5)
 imgio.prune_previews(fd, "new", now=now)
 assert names() == [".pv.fresh", "a", "b", "c", "new"], names()
@@ -887,6 +887,11 @@ imgio.prune_previews(fd, "new", now=now, max_bytes=15)   # b, c, new = 30 bytes 
 assert "b" not in names() and "new" in names(), names()
 imgio.prune_previews(fd, "new", now=now, max_files=0, max_bytes=0)
 assert names() == [".pv.fresh", "new"], names()          # the copy just made always stays
+# a copy touched in the last hour is never removed by the ceilings, an older one is
+mk("hour", 10, 1800); mk("two", 10, 7200); mk("three", 10, 5000)
+imgio.prune_previews(fd, "new", now=now, max_files=0, max_bytes=0)
+assert "hour" in names() and "two" not in names() and "three" not in names(), names()
+assert imgio.PREVIEW_MAX_BYTES >= 1024**3 and imgio.PREVIEW_MAX_FILES >= 1000
 PY
 # the source is opened once: replacing the path afterwards cannot change what is read from the descriptor
 python3 -B - "$SRC" "$STK" "$T" <<'PY' && ok "imgio: bytes come from the descriptor opened first, not from the path as it is later" || bad "swapped path"
